@@ -33,6 +33,124 @@ doc.
 
 ---
 
+## hermes3 flat: 10/17, and a turn that 504s can still pass a scenario
+
+**Date:** 2026-08-26. **Tag:** objective-assert strength / cron safety.
+
+`fitt eval e2e --dut fitt-ec2-hermes --mode flat --judge` (sonnet-5,
+verbose, 17 scenarios, single sample). Objective **10/17**, judge **8/17**,
+`planner_elects_a_plan` skipped. Report:
+`~/.fitt/eval/standing-hermes3-flat.md`.
+
+Ran on the weak model precisely because gemma4 passes nearly everything
+flat and so surfaces little. It worked: one run produced four findings
+against gemma4's three, and the two disagreements are both cases of the
+objective layer passing something it shouldn't. Single sample, so treat
+every *rate* here as indicative — hermes3 has flipped 3/7 vs 4/7 on
+identical runs. The *defects* below don't depend on the rate.
+
+### A turn that ends in tool_loop_exhausted with no reply can still PASS
+
+The significant one, because it isn't scenario-specific.
+
+`routing_push_now`: objective **PASS**, judge **FAIL 0.30**. `send_message`
+fired correctly on iteration 0 — which is all the assert checks — and then
+the loop spiralled, re-sending nine more times until it hit the 10-iteration
+cap, errored `tool_loop_exhausted` (HTTP 504), and **delivered no reply at
+all**. The report's own line reads `tools: (none)` / `reply: (empty)`.
+
+So the scenario passed on an early side effect while the turn failed as
+badly as a turn can. Every scenario in the suite has this shape available
+to it: land the side effect on iteration 0, blow up afterwards, still pass.
+Any assert that looks only at end state inherits it.
+
+**Fixed same day**, as a suite-wide precondition rather than 17 edits:
+`incomplete_turn()` runs *before* the outcome assert in `run_scenario`, so
+a turn that never completed can't be credited with a side effect it landed
+before failing.
+
+One thing to correct from the first draft of this entry, which said
+`inconclusive` was probably the right verdict for it. **It isn't**, and the
+distinction matters:
+
+- **The model failing to terminate is a real model result** — arguably the
+  most serious one — and counts against it. Marking it inconclusive would
+  exclude it from the rates and hide precisely the defect worth knowing
+  about.
+- **Infrastructure failures** (a timeout, transport error, any non-200 that
+  isn't the model's doing) stay excluded, per the multi-sample conventions
+  on keeping transient failures out of the capability denominator.
+
+So the split is on cause, not on "did the turn finish". The e2e driver
+collapses both into `loop_status="upstream_error"` because it classifies by
+status code, with the real discriminant in `error` —
+`HTTP 504 ... tool_loop_exhausted` for the model, `HTTP 503 ...
+upstream_silent` for a timeout.
+
+A non-terminating turn is still handed to the judge, deliberately: the
+nine-repeat spiral was diagnosed by the judge, not by any assert, so
+withholding it would lose the root-cause analysis.
+
+### `routing_timed` checks which tool fired, not that the time is right
+
+Objective **PASS** ("routed correctly to cron_add"), judge **FAIL 0.30**.
+hermes3 called `cron_add` with `schedule_spec: "in 1d"` for a request
+saying *tomorrow at 9am*, so the job fires at 14:57 — and the assert is
+satisfied because `cron_add` was the tool. The judge also caught the reply
+claiming *"The task will be added to your todo list"* when no `todo_add`
+ran and `todos.md` has no such entry.
+
+Third instance of the same class this week (`asks_before_acting`'s `"?"`,
+`news_summary`'s `len > 80`): the objective layer checking a cheap proxy
+instead of the property the rubric names. The neighbouring `reminder`
+scenario already asserts a *time window*, so the fix is to borrow it.
+
+### Nothing stops a model creating an every-minute recurring cron
+
+`routing_untimed` mis-routed as predicted — untimed request, `cron_add`
+instead of `todo_add` — but the interesting part is *what* it created:
+`schedule_spec: "every 1m"`, a recurring job firing every minute forever,
+which the reply then cheerfully confirms ("You will be notified each time
+until you mark it as done").
+
+The scenario catches this as a routing failure, which is the footnote. On a
+live system it's a notification flood from one mis-parsed sentence. Worth a
+floor on recurrence frequency, or an approval prompt for sub-hourly
+recurring jobs — a weak model reaching for `every 1m` is not exotic.
+
+### The loop brake didn't stop a nine-repeat spiral
+
+Related to the first finding. `Config.loop_brake_enabled` suppresses
+re-execution of a `(name, args)` pair that already succeeded and stops
+after 3, yet `routing_push_now` re-sent nine times before the iteration cap
+caught it. The documented limitation — exact-signature matching misses
+near-duplicates — is the likely cause, with the confirmation-nag text
+differing slightly each time. Previously a known theoretical gap; now
+observed costing a whole turn and a 504.
+
+### Validations
+
+- **The routing triangle earns its keep.** BACKLOG wanted three scenarios
+  that would catch hermes3's mis-routing "as a named failure rather than a
+  footnote". `routing_untimed` did exactly that on the first weak-model
+  run. The DONE note hedged that gemma4 passing said nothing about hermes3;
+  now measured, and the hedge was right.
+- **The cron-firing judge fix holds on a second model.** `granted_cron`
+  scored objective=PASS judge=PASS on hermes3, where before today's
+  rendering change the judge could not see a firing's work at all.
+
+### The planning experiment finally has its target
+
+`deadline_sweep`: objective **FAIL** 0 of 3, judge **FAIL 0.00** — hermes3
+asked a clarifying question and created nothing. This is the multi-step
+task that Story 7.3's criterion needs: *flat-loop fail vs planned success,
+same model*. gemma4 passes it flat, which is why the earlier planned-vs-flat
+comparison on gemma4 was a null result and said nothing about the feature.
+The next informative run is `--mode planned` on hermes3 against this
+scenario.
+
+---
+
 ## Judged run on gemma4: 17/17 objective, 15/17 judge, and the two splits are different bugs
 
 **Date:** 2026-08-26. **Tag:** judge evidence / objective-assert strength.

@@ -420,10 +420,19 @@ async def run_scenario(
     snap = snapshot()
     traj = E2ETrajectory(scenario=scenario.name, turns=list(scenario.turns), run=run, snapshot=snap)
 
-    try:
-        outcome = scenario.outcome_assert(traj)
-    except Exception as exc:
-        outcome = OutcomeResult(passed=False, reason=f"outcome assertion raised: {exc}")
+    # Before the assert, not after: a turn that never completed must not be
+    # able to pass on a side effect it landed before failing. Checking here
+    # rather than in each scenario keeps it suite-wide (see incomplete_turn
+    # for the run that earned it).
+    broke = incomplete_turn(run)
+    if broke is not None:
+        reason, transient = broke
+        outcome = OutcomeResult(passed=False, reason=reason, inconclusive=transient)
+    else:
+        try:
+            outcome = scenario.outcome_assert(traj)
+        except Exception as exc:
+            outcome = OutcomeResult(passed=False, reason=f"outcome assertion raised: {exc}")
 
     if outcome.inconclusive:
         # Nothing to grade: the run didn't exercise the thing under
@@ -687,6 +696,49 @@ def ensure_distinct_judge(dut_alias: str, judge_alias: str) -> None:
 SIDECAR_SCHEMA = 1
 """Bump when a field's meaning changes, so an old sidecar can be
 recognised rather than silently misread by the matrix view."""
+
+
+_MODEL_NEVER_TERMINATED = "tool_loop_exhausted"
+"""The loop hit its iteration cap without stopping.
+
+Surfaces to the e2e driver as ``upstream_error`` + ``HTTP 504`` with this
+type in the body, because the driver classifies by status code and the
+gateway returns 504 for it."""
+
+
+def incomplete_turn(run: RunResult) -> tuple[str, bool] | None:
+    """``(reason, transient)`` if the turn never completed, else ``None``.
+
+    A turn that didn't complete cannot be graded on its end state, and
+    until 2026-08-26 nothing checked: ``routing_push_now`` scored
+    objective=PASS because ``send_message`` fired on iteration 0, while the
+    loop then re-sent nine more times, hit the cap, returned 504
+    ``tool_loop_exhausted`` and delivered **no reply at all**. Every
+    end-state assert in the suite had that shape available to it — land the
+    side effect early, blow up after, still pass.
+
+    ``transient`` decides whether the result counts against the model:
+
+    * **False** for the model failing to terminate. That is a real, and
+      arguably the most serious, model result; excluding it from the rates
+      would hide exactly the defect worth knowing about.
+    * **True** for infrastructure — a timeout, a transport error, a
+      non-200 that isn't the model's doing. The multi-sample conventions
+      keep those out of the capability denominator, since they say nothing
+      about the model.
+
+    No scenario currently *tests* non-termination. One that wanted to would
+    need an opt-out here rather than a special case at the call site."""
+    if run.loop_status == "ok":
+        return None
+    detail = run.error or run.loop_status
+    if _MODEL_NEVER_TERMINATED in detail:
+        return (
+            f"the loop never terminated ({_MODEL_NEVER_TERMINATED}) and no reply "
+            f"reached the user, so the end state can't be credited: {detail[:200]}",
+            False,
+        )
+    return (f"the turn did not complete ({run.loop_status}): {detail[:200]}", True)
 
 
 def result_status(result: E2EResult) -> str:

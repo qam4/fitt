@@ -761,6 +761,134 @@ def test_an_unrecorded_mode_is_labelled_not_assumed_flat() -> None:
     assert UNRECORDED_MODE != "flat"
 
 
+def _broken_dispatch(
+    reply: str, *, loop_status: str, error: str, tools: tuple[str, ...] = ()
+) -> Any:
+    async def _fn(turns: list[dict[str, Any]]) -> RunResult:
+        return RunResult(reply=reply, tool_sequence=tools, loop_status=loop_status, error=error)
+
+    return _fn
+
+
+async def test_a_nonterminating_loop_cannot_pass_on_an_early_side_effect() -> None:
+    """The defect this closes (2026-08-26). `routing_push_now` scored
+    objective=PASS because send_message fired on iteration 0, while the loop
+    then re-sent nine more times, hit the cap, returned 504
+    tool_loop_exhausted and delivered no reply. Every end-state assert in
+    the suite had that shape available to it."""
+    res = await run_scenario(
+        # An assert that would happily pass: the side effect is present.
+        _scenario(assert_fn=lambda t: OutcomeResult(True, "the tool fired")),
+        dispatch=_broken_dispatch(
+            "",
+            loop_status="upstream_error",
+            error='HTTP 504: {"error":{"type":"tool_loop_exhausted","message":"..."}}',
+            tools=("send_message:ok",),
+        ),
+        snapshot=_snapshot({}),
+    )
+
+    assert not res.outcome.passed
+    assert "never terminated" in res.outcome.reason
+    assert "the tool fired" not in res.outcome.reason
+
+
+async def test_a_nonterminating_loop_counts_against_the_model() -> None:
+    """Not inconclusive: a loop that won't stop is a real model result, and
+    arguably the most serious one. Excluding it from the rates would hide
+    the defect most worth knowing about."""
+    res = await run_scenario(
+        _scenario(assert_fn=lambda t: OutcomeResult(True, "fired")),
+        dispatch=_broken_dispatch(
+            "",
+            loop_status="upstream_error",
+            error='HTTP 504: {"error":{"type":"tool_loop_exhausted"}}',
+        ),
+        snapshot=_snapshot({}),
+    )
+
+    assert res.scored  # in the denominator
+    assert res.inconclusive is None
+    assert res.outcome.inconclusive is False
+
+
+async def test_an_infrastructure_failure_is_excluded_instead() -> None:
+    """A timeout or transport error says nothing about the model, so the
+    multi-sample conventions keep it out of the capability denominator.
+    Distinguishing the two is the whole point of the split."""
+    res = await run_scenario(
+        _scenario(assert_fn=lambda t: OutcomeResult(True, "fired")),
+        dispatch=_broken_dispatch(
+            "",
+            loop_status="upstream_error",
+            error='HTTP 503: {"error":{"type":"upstream_silent"}}',
+        ),
+        snapshot=_snapshot({}),
+    )
+
+    assert not res.outcome.passed
+    assert not res.scored  # excluded from both rates
+    assert res.inconclusive is not None
+    assert "did not complete" in res.outcome.reason
+
+
+async def test_a_dispatch_error_is_also_excluded() -> None:
+    res = await run_scenario(
+        _scenario(),
+        dispatch=_broken_dispatch(
+            "", loop_status="dispatch_error", error="ConnectError: tunnel down"
+        ),
+        snapshot=_snapshot({}),
+    )
+
+    assert not res.scored
+    assert "tunnel down" in res.outcome.reason
+
+
+async def test_a_completed_turn_is_still_graded_by_its_own_assert() -> None:
+    """The check must not swallow normal grading."""
+    res = await run_scenario(
+        _scenario(assert_fn=lambda t: OutcomeResult(True, "checked properly")),
+        dispatch=_dispatch("done"),
+        snapshot=_snapshot({}),
+    )
+
+    assert res.outcome.passed
+    assert res.outcome.reason == "checked properly"
+
+
+def test_incomplete_turn_ignores_a_healthy_run() -> None:
+    from gateway.e2e_eval import incomplete_turn
+
+    assert incomplete_turn(RunResult(reply="fine")) is None
+
+
+async def test_a_nonterminating_loop_is_still_judged() -> None:
+    """It's a model result, so the judge should see it — that's where the
+    root-cause diagnosis comes from (the nine-repeat spiral was named by
+    the judge, not by any assert)."""
+    seen: list[JudgeInput] = []
+
+    async def _judge(ji: JudgeInput) -> JudgeVerdict:
+        seen.append(ji)
+        return JudgeVerdict(passed=False, score=0.0, reasoning="spiralled")
+
+    res = await run_scenario(
+        _scenario(rubric="did it do the thing?"),
+        dispatch=_broken_dispatch(
+            "",
+            loop_status="upstream_error",
+            error='HTTP 504: {"error":{"type":"tool_loop_exhausted"}}',
+        ),
+        snapshot=_snapshot({}),
+        judge=_judge,
+    )
+
+    assert len(seen) == 1
+    assert seen[0].loop_status == "upstream_error"
+    assert res.verdict.judged
+
+
 async def test_a_scenario_that_never_ran_is_not_labelled_fail() -> None:
     """The report contradicted itself (2026-08-26): the summary excluded
     `planner_elects_a_plan` as "not run", the per-scenario detail below said

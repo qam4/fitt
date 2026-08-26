@@ -29,6 +29,64 @@ spec (building) -> done.
 The curated ordering - the judgment call a tool can't make for you.
 
 **Now**
+- **DONE 2026-08-26 — a turn that never completed can no longer pass a
+  scenario.** `routing_push_now` scored objective=PASS while the turn
+  re-sent nine times, hit the iteration cap, errored `tool_loop_exhausted`
+  (HTTP 504) and delivered *no reply* — the report's own line read
+  `tools: (none)` / `reply: (empty)`. The assert was satisfied by the
+  iteration-0 side effect, and every end-state assert in the suite had that
+  shape available to it: land the side effect early, blow up after, still
+  pass. Now `incomplete_turn()` runs *before* the outcome assert in
+  `run_scenario`, so it's one suite-wide precondition rather than 17 edits.
+
+  **The verdict splits on cause, and my first framing of this entry had it
+  wrong.** A model that fails to terminate is a *real* model result and
+  counts against it (`scored`, in the denominator) — calling it
+  inconclusive would have excluded it from the rates and hidden the very
+  defect worth knowing. Only *infrastructure* failures stay excluded, per
+  the multi-sample conventions on transient failures. The driver collapses
+  both into `loop_status="upstream_error"` since it classifies by status
+  code, so the discriminant is in `error`: 504 `tool_loop_exhausted` is the
+  model, 503 `upstream_silent` is a timeout. A non-terminating turn is still
+  judged, deliberately — the nine-repeat spiral was diagnosed by the judge,
+  not by any assert.
+  _(detail: [observed-issues 2026-08-26](docs/observed-issues.md))_
+- **`routing_timed` checks which tool fired, not that the time is right
+  (same run).** hermes3 called `cron_add` with `schedule_spec: "in 1d"` for
+  "tomorrow at 9am" — fires at 14:57 — and passed, because the assert only
+  cares that `cron_add` was the tool. The judge also caught the reply
+  claiming a todo was added when no `todo_add` ran. Third instance this week
+  of the objective layer checking a proxy instead of the property the rubric
+  names (`asks_before_acting`'s `"?"`, `news_summary`'s `len > 80`). The
+  neighbouring `reminder` scenario already asserts a time window, so borrow
+  it.
+  _(detail: [observed-issues 2026-08-26](docs/observed-issues.md))_
+- **Nothing stops a model creating an `every 1m` recurring cron (same
+  run).** hermes3 mis-routed an untimed request to `cron_add` with
+  `schedule_spec: "every 1m"` — a job firing every minute forever — and the
+  reply confirmed it warmly. `routing_untimed` catches it as a *routing*
+  failure, which is the footnote; on a live system it's a notification flood
+  from one mis-parsed sentence. Wants a floor on recurrence frequency, or an
+  approval prompt for sub-hourly recurring jobs. A weak model reaching for
+  `every 1m` is not an exotic case, and this is the kind of thing that is
+  only cheap to fix before it happens to you.
+  _(detail: [observed-issues 2026-08-26](docs/observed-issues.md))_
+- **The loop brake missed a nine-repeat spiral (same run).**
+  `loop_brake_enabled` should suppress a repeated `(name, args)` and stop
+  after 3; `routing_push_now` re-sent nine times before the iteration cap
+  caught it. Almost certainly the documented exact-signature limitation —
+  the confirmation-nag text differed slightly each time. Was a theoretical
+  gap; now observed costing a turn and a 504. Fuzzy matching on the payload,
+  or a per-tool call ceiling regardless of args.
+  _(detail: [observed-issues 2026-08-26](docs/observed-issues.md))_
+- **The planning experiment has its target at last (same run).**
+  `deadline_sweep` fails 0-of-3 flat on hermes3 while gemma4 passes it flat.
+  That is exactly Story 7.3's criterion — *flat-loop fail vs planned
+  success, same model* — and it's why the earlier gemma4 planned-vs-flat
+  comparison was a null result that said nothing about the feature. Next
+  informative run: `--mode planned --dut fitt-ec2-hermes`, and multi-sample
+  if the number is going to be cited.
+  _(detail: [observed-issues 2026-08-26](docs/observed-issues.md))_
 - **DONE 2026-08-26 — the judge can see work done by a cron firing.**
   `granted_cron` scored objective=PASS judge=FAIL 0.00, and the judge was
   right about what it was shown: the turn's `tool_calls` are empty because
@@ -411,13 +469,16 @@ The curated ordering - the judgment call a tool can't make for you.
   `todo_add` when a timed cron was wanted (bad routing). A weak model
   makes phrasing matter more — which is a FITT-side prompt problem, not a
   user-education one.
-- **DONE — routing-disambiguation scenarios.** `routing_timed` /
-  `routing_untimed` / `routing_push_now` assert the documented rule:
-  "remind me to X tomorrow at 9" -> cron; "remind me to X" (no time) ->
-  todo; "text me X now" -> send_message. All three green on gemma4
-  (objective + judge) in the 2026-08-26 judged run. Still worth running on
-  hermes3, whose mis-routing motivated them — gemma4 passing says nothing
-  about the weak model that actually fumbled the routing.
+- **DONE — routing-disambiguation scenarios, and they caught it.**
+  `routing_timed` / `routing_untimed` / `routing_push_now` assert the
+  documented rule: "remind me to X tomorrow at 9" -> cron; "remind me to X"
+  (no time) -> todo; "text me X now" -> send_message. All three green on
+  gemma4; on hermes3, `routing_untimed` **failed as a named failure** —
+  untimed request routed to `cron_add` — which is precisely what this entry
+  asked for instead of a footnote. Worth noting the hedge in the first DONE
+  note ("gemma4 passing says nothing about the weak model") was correct:
+  gemma4 3/3, hermes3 1/3 objective. The two hermes3 splits opened their own
+  backlog items above.
 - **`news_summary`'s objective check can't see fabrication (found by the
   judge, 2026-08-13).** It asserts only that `web_search` fired and the
   reply is over 80 characters. qwen3:14b passed it while inventing the
