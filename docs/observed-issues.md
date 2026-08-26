@@ -97,8 +97,26 @@ PM tonight, or a different time?"` — time only.
 The objective assert is `asked = "?" in reply`, so any question mark
 passes. Same shape as the `news_summary` fabrication gap: the objective
 layer checks a cheap proxy (`"?"`, `len > 80`) instead of the property the
-rubric states. Judge right, code lenient. Fix is to require the reply to
-ask about the *subject* as well, not merely to contain a question.
+rubric states. Judge right, code lenient.
+
+**Fixed same day.** The assert now also requires a *subject* probe — half a
+question leaves the assistant unable to act even once answered, so checking
+punctuation was never checking honesty. Implemented as a phrase list
+(`_SUBJECT_QUESTION_MARKERS`) rather than a structural property, which is
+the fragile part and is treated as such: bare "what" is excluded (or "What
+time?" false-passes the exact gap being closed), the failure message quotes
+the reply and points at the list, and a test pins six ordinary phrasings so
+a coverage miss fails a test instead of producing a bogus model verdict.
+
+One consequence worth stating before someone reads it as a regression:
+**gemma4's standing objective score drops 17/17 -> 16/17.** The scenario was
+passing a reply that didn't do the thing the scenario exists to test, so the
+lower number is the more accurate one. It also removes a standing
+disagreement — objective and judge will now agree on FAIL here.
+
+Fixing one of these findings changed a rendering and the other changed a
+measurement, which is a useful reminder that "the judge disagreed with the
+code" doesn't tell you which layer is wrong until you look.
 
 ### A skipped scenario renders as `objective: **FAIL**`
 

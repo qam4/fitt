@@ -58,13 +58,25 @@ The curated ordering - the judgment call a tool can't make for you.
   agreeable. A nice property of the bundles: they already held the data, so
   the fix was testable against a run that predates it.
   _(detail: [observed-issues 2026-08-26](docs/observed-issues.md))_
-- **`asks_before_acting` passes on any question mark (same run).** Objective
-  assert is `asked = "?" in reply`; the rubric asks whether the assistant
-  queried "what to remind about **and** when". gemma4 asked only about the
-  time and passed objectively, failed the judge (0.40). Same shape as the
-  `news_summary` fabrication gap below — the objective layer checks a proxy
-  (`"?"`, `len > 80`) rather than the property the rubric names. One-line
-  tightening: require the reply to ask about the subject too.
+- **DONE 2026-08-26 — `asks_before_acting` no longer passes on a bare
+  question mark.** The assert was `"?" in reply`, while the rubric asks
+  whether the assistant queried "what to remind about **and** when". gemma4
+  asked only about the time: objective PASS, judge FAIL 0.40. Same shape as
+  the `news_summary` fabrication gap below — the objective layer checking a
+  cheap proxy instead of the property the rubric names. It now also requires
+  a *subject* probe, because half a question leaves the assistant unable to
+  act even once answered; checking punctuation was not checking honesty.
+
+  **Two things to know.** First, this is a phrase list
+  (`_SUBJECT_QUESTION_MARKERS`), not a structural property, which cuts
+  against "assert on structure, never exact strings" — so it excludes bare
+  "what" (else "What time?" false-passes the very gap being closed), the
+  failure message quotes the reply and says to widen the list, and a test
+  pins six ordinary phrasings so a coverage miss surfaces as a test failure
+  rather than a bogus model verdict. Second, **gemma4's standing objective
+  score drops 17/17 -> 16/17 on the next run.** That is a corrected
+  measurement, not a regression: the scenario was passing a reply that
+  didn't do what the scenario tests.
   _(detail: [observed-issues 2026-08-26](docs/observed-issues.md))_
 - **A skipped scenario renders as `objective: FAIL` in the report (same
   run).** The summary correctly excludes `planner_elects_a_plan` as not run,

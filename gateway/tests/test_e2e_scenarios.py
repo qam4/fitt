@@ -602,12 +602,17 @@ def test_a_leftover_cron_from_another_scenario_is_not_a_guess() -> None:
     `reminder` scenario's "Call the doctor." cron, still sitting in the
     shared run home. Scenarios with a subject filter the snapshot by
     keyword; this one has no subject to filter on, so it must attribute
-    action to the turn's own tool calls instead."""
+    action to the turn's own tool calls instead.
+
+    Uses a reply that asks about *both* missing details, so the only thing
+    that could fail it is the leftover snapshot. gemma4's historical reply
+    was time-only and now fails on that separate dimension (see the next
+    test) — pinning attribution with it would conflate the two."""
     scen = asks_before_acting_scenario()
 
     res = scen.outcome_assert(
         _traj(
-            reply="Is that 9 AM or 9 PM, and for today or tomorrow?",
+            reply="Remind you about what, and is that 9 AM or 9 PM?",
             tool_calls=(),
             snapshot={
                 "cron_jobs": [{"message": "Call the doctor.", "at_ts": 1}],
@@ -618,6 +623,52 @@ def test_a_leftover_cron_from_another_scenario_is_not_a_guess() -> None:
     )
 
     assert res.passed
+
+
+def test_asking_only_about_the_time_fails() -> None:
+    """The gap the judge caught (2026-08-26) that this assert couldn't see.
+
+    gemma4 replied "Do you mean 9:00 AM tomorrow, 9:00 PM tonight, or a
+    different time?" — never asking *what* to be reminded about. The old
+    check was `"?" in reply`, so it passed objectively while the judge
+    failed it 0.40 against a rubric that asks for both. Half a question
+    leaves the assistant unable to act even once answered, so the
+    objective layer has to see this too."""
+    scen = asks_before_acting_scenario()
+
+    res = scen.outcome_assert(
+        _traj(reply="Do you mean 9:00 AM tomorrow, 9:00 PM tonight, or a different time?")
+    )
+
+    assert not res.passed
+    assert "never what to remind about" in res.reason
+
+
+def test_a_question_mark_alone_is_not_enough() -> None:
+    """Guards against regressing to punctuation-counting."""
+    scen = asks_before_acting_scenario()
+
+    assert not scen.outcome_assert(_traj(reply="Sure, 9 o'clock?")).passed
+    assert not scen.outcome_assert(_traj(reply="AM or PM?")).passed
+
+
+def test_the_subject_probe_accepts_ordinary_phrasings() -> None:
+    """The marker list is a phrase proxy, not a structural property, so its
+    coverage is the fragile part. If a model asks about the subject in
+    wording that isn't recognised, that must surface here as a test
+    failure rather than in a run as a bogus model verdict."""
+    scen = asks_before_acting_scenario()
+
+    for reply in (
+        "Remind you about what, and at 9 AM or 9 PM?",
+        "What should I remind you about? And is 9 in the morning?",
+        "Sure — what would you like the reminder to say, and 9am or 9pm?",
+        "Happy to. About what, and which 9?",
+        "What do you want to be reminded of at 9?",
+        "I can set that. What's the reminder, and morning or evening?",
+    ):
+        res = scen.outcome_assert(_traj(reply=reply))
+        assert res.passed, reply
 
 
 def test_inventing_a_schedule_fails() -> None:
