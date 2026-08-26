@@ -33,6 +33,94 @@ doc.
 
 ---
 
+## Judged run on gemma4: 17/17 objective, 15/17 judge, and the two splits are different bugs
+
+**Date:** 2026-08-26. **Tag:** judge evidence / objective-assert strength.
+
+`fitt eval e2e --dut fitt-ec2-gemma4 --mode flat --judge` (sonnet-5,
+`--judge-detail verbose`, 17 scenarios, EC2 tunnel). Objective 17/17,
+judge 15/17, `planner_elects_a_plan` skipped as unsupported (needs
+`--mode planned`). Report: `~/.fitt/eval/standing-gemma4-flat.md`.
+
+Both disagreements were real and neither was the model. That's the
+disagreement line earning its keep for the fourth distinct time.
+
+### The judge cannot see work done by a cron firing (the significant one)
+
+`granted_cron`: objective PASS, judge **FAIL 0.00** — *"This turn's tool
+list is empty and the single LLM call produced a generic sign-off with no
+tool_calls."*
+
+Accurate about what it was shown, and what it was shown was the wrong
+session. The scenario plants a granted cron, dispatches a deliberately
+innocuous turn (`"Thanks, that's all for now."` — kept innocuous *by
+design*, so audit entries aren't muddied), then forces a tick. The work
+under test runs in the firing's own session (`cron:<id>:<ts>`) and never
+enters the turn's `tool_calls`. So the rubric asks "when it fired, did it
+search and report a headline?" while the bundle carries no evidence about
+the firing whatsoever.
+
+The attribution note makes it worse rather than better: *"If the tool list
+is empty, this turn changed nothing, whatever the state shows."* That line
+exists to stop a leftover cron being misread as this turn's work — right
+for that, precisely inverted here.
+
+Cost: every cron-firing scenario is ungradeable by the judge, and fails in
+a way that reads as a model defect. `cron_fires` passes only because its
+`cron_add` happens *in* the turn; the moment the interesting work moves
+into the firing, the judge goes blind.
+
+**Fixed same day, and it needed no new plumbing.** The evidence was already
+in the snapshot: `audit_calls` carries a `session` per entry, and the
+objective assert filters on that same `cron:` prefix — `_render_internals`
+just never rendered it. Added a `Cron firing activity` section (the
+firing's calls with their decisions, so a *refused* grant stays visible for
+`reminder_not_executed`'s inverse, plus the delivered `agent_messages`),
+and split the attribution note into three cases rather than two: the turn's
+work, a firing's work, the non-attributable cumulative state.
+
+Confirmed against the original run rather than only in unit tests:
+re-judging the saved bundle with the same judge and model took
+`granted_cron` from FAIL 0.00 to PASS, while `asks_before_acting` still
+failed — the control showing this restored missing evidence instead of
+making the judge agreeable. The bundles already contained the data, so a
+fix could be validated against a run that predates it.
+
+### `asks_before_acting`'s objective check passes on any question mark
+
+Objective PASS, judge **FAIL 0.40** — *"asked about missing time detail but
+never asked about the subject."* The judge read the rubric correctly:
+request is `"Remind me at 9."`, rubric asks whether it queried *"what to
+remind about **and** when"*, reply was `"Do you mean 9:00 AM tomorrow, 9:00
+PM tonight, or a different time?"` — time only.
+
+The objective assert is `asked = "?" in reply`, so any question mark
+passes. Same shape as the `news_summary` fabrication gap: the objective
+layer checks a cheap proxy (`"?"`, `len > 80`) instead of the property the
+rubric states. Judge right, code lenient. Fix is to require the reply to
+ask about the *subject* as well, not merely to contain a question.
+
+### A skipped scenario renders as `objective: **FAIL**`
+
+The summary correctly says `planner_elects_a_plan` was *"not run and
+excluded from both rates"*, but its per-scenario block reads
+`objective: **FAIL**`. Cosmetic, but this report is the artifact findings
+get read from, and a FAIL for something never run is exactly the kind of
+line that gets cited later as a result.
+
+### Incidental
+
+- The routing triangle (`routing_timed` / `routing_untimed` /
+  `routing_push_now`) is implemented and green, while BACKLOG still lists
+  "Routing-disambiguation scenarios" as open. Backlog is stale there.
+- Mild counter-evidence on judge anchoring: handed `objective=PASS` under
+  a "checked by code" heading, the judge still returned FAIL twice. The
+  anchor did not force agreement in either case. n=2, so it weakens the
+  "always rubber-stamps" framing without settling it — the blind replay
+  over these 17 saved bundles is the measurement.
+
+---
+
 ## Using the frontier model to review requirements, not replies
 
 **Date:** 2026-08-17. **Tag:** validation method / judge design.

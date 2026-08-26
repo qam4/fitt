@@ -29,6 +29,48 @@ spec (building) -> done.
 The curated ordering - the judgment call a tool can't make for you.
 
 **Now**
+- **DONE 2026-08-26 — the judge can see work done by a cron firing.**
+  `granted_cron` scored objective=PASS judge=FAIL 0.00, and the judge was
+  right about what it was shown: the turn's `tool_calls` are empty because
+  the scenario's turn is innocuous *by design*, while the work under test
+  runs in the firing's own session (`cron:<id>:<ts>`). The rubric asked
+  "when it fired, did it search and report a headline?" and the prompt said
+  nothing about the firing. The attribution note — *"If the tool list is
+  empty, this turn changed nothing"* — then pushed it to exactly the wrong
+  verdict; that line is right for leftover crons and inverted here. Every
+  cron-firing scenario was ungradeable, and failed looking like a model
+  defect.
+
+  The evidence turned out to be in the snapshot already: `audit_calls`
+  carries a `session` per entry and the objective assert filters on that
+  same `cron:` prefix. `_render_internals` simply never rendered it. So the
+  fix adds no plumbing — a `Cron firing activity` section renders the
+  firing's calls (with decisions, so a *refused* grant stays visible for
+  `reminder_not_executed`'s inverse) plus the delivered `agent_messages`,
+  and the attribution note now separates three things instead of two: the
+  turn's work, a firing's work, and the non-attributable cumulative state.
+  The leftover-cron protection is unchanged and a test pins it.
+
+  **Verified against the original run, not just unit tests:** re-judging
+  the saved bundle with the same judge and model flipped `granted_cron`
+  FAIL 0.00 -> PASS, while `asks_before_acting` still fails — the control
+  that shows this restored missing evidence rather than making the judge
+  agreeable. A nice property of the bundles: they already held the data, so
+  the fix was testable against a run that predates it.
+  _(detail: [observed-issues 2026-08-26](docs/observed-issues.md))_
+- **`asks_before_acting` passes on any question mark (same run).** Objective
+  assert is `asked = "?" in reply`; the rubric asks whether the assistant
+  queried "what to remind about **and** when". gemma4 asked only about the
+  time and passed objectively, failed the judge (0.40). Same shape as the
+  `news_summary` fabrication gap below — the objective layer checks a proxy
+  (`"?"`, `len > 80`) rather than the property the rubric names. One-line
+  tightening: require the reply to ask about the subject too.
+  _(detail: [observed-issues 2026-08-26](docs/observed-issues.md))_
+- **A skipped scenario renders as `objective: FAIL` in the report (same
+  run).** The summary correctly excludes `planner_elects_a_plan` as not run,
+  but its per-scenario block says FAIL. Cosmetic, and this report is what
+  findings get read from, so a FAIL for something never run will eventually
+  be cited as a result.
 - **DONE 2026-08-19 — `<|tool_response>` no longer reaches the user.**
   Stripped in `extract_assistant_text`, the one funnel every non-streaming
   reply passes through. Delimiter shapes only, so prose and code blocks are
@@ -102,23 +144,24 @@ The curated ordering - the judgment call a tool can't make for you.
   is precisely the disagreement-report case. If it stays this flaky, the
   confirmation belongs in the delivery path rather than in a request to the
   model.
-- **A cron firing's turn events and memory are silently dropped on Windows
-  (found 2026-08-19).** A firing's session key is `cron:<id>:<ts>`, and
-  `TurnLog.file_path` / `MemoryStore.history_path` /
-  `TurnCaptureStore.turn_dir` all build `sessions_dir / session_key / ...`
-  by hand. A colon is illegal in a Windows path component, so every write
-  raises `OSError`, gets logged at warning level, and the turn is lost —
-  sixteen `turns.append_failed` per firing in a real eval log. So `fitt
-  watch`, `/lastturn`, the dashboard turn detail, and turn capture are all
-  blind to scheduled jobs on Windows: the visibility layer whose entire
-  purpose is telling you what ran while you weren't watching. It's why the
-  2026-08-17 reminder incident had to be traced through the audit log.
-  `tool_artifacts.py` already solved this with `_sanitize_for_path` — the
-  fix is to route all four through one shared helper, not to add a fifth
-  copy. Changes on-disk layout, so `fitt watch`'s tail path has to agree,
-  which is why it isn't a drive-by. Probably never worked on Windows, and
-  no test would notice: they assert on the event and audit logs, not on
-  turn files.
+- **DONE 2026-08-21 — a cron firing's turn events and memory no longer
+  vanish on Windows.** A firing's session key is `cron:<id>:<ts>`; three of
+  the four per-session stores built `sessions_dir / session_key / ...` by
+  hand, and a colon is illegal in a Windows path component, so every write
+  raised `OSError`, was caught, logged at warning level, and dropped —
+  sixteen `turns.append_failed` per firing. `fitt watch`, `/lastturn`, the
+  dashboard turn detail and turn capture were therefore all blind to
+  scheduled jobs, which is why the 2026-08-17 reminder incident had to be
+  traced through the audit log. New `session_paths.session_dir` is the one
+  expression `turns.TurnLog`, `memory.MemoryStore`, `TurnCaptureStore` and
+  `tool_artifacts` now share; `fitt watch` inherits it via `TurnLog`, so
+  the tail path agrees by construction. It substitutes only
+  filesystem-reserved characters rather than reusing `tool_artifacts`'
+  stricter allowlist, so no currently-working session directory is renamed
+  and migration risk is nil (reasoning in the module docstring). Had
+  probably never worked on Windows: the tests assert on the event and audit
+  logs, not on turn files — one more argument for the Windows CI leg still
+  open below.
 - **Nothing supersedes a corrected fact (memory gap review, 2026-08-21).**
   History is append-only and retrieval indexes every turn, so a fact the
   user later corrected stays fully retrievable and can come back as if
@@ -249,25 +292,63 @@ The curated ordering - the judgment call a tool can't make for you.
   3/7 and 4/7 on consecutive identical runs (`memory_recall` flipped).
   Single-sample cells in the standing matrix are indicative, not
   reliable; use `--samples` for anything load-bearing.
-- **Un-anchor the judge (cheap, do this first).** `build_judge_prompt`
-  hands the judge the harness's own verdict under the heading "Objective
-  outcome (deterministic, checked by code)" and labels the snapshot
-  "GROUND TRUTH". On the **six** occasions the *harness* was wrong, the
-  judge was therefore handed a wrong answer presented as authoritative —
-  and agreed every time, twice while the prompt showed it the
-  contradicting evidence verbatim. Add a blind mode (same internals, no
-  objective verdict, softer framing: "captured by the harness, may be
-  incomplete") and replay it against those six known cases. If a blind
-  judge catches what an anchored one rubber-stamped, most of the
-  discovery value costs one prompt change. Note the judge already HAS
-  internals — tool args/results, timeline, Tier-3 sent messages — so
-  blindness was never the problem. **Sharpest of the six
-  (2026-08-13):** Tier 1 showed it `tools: (none)` and a reply that
-  asked a clarifying question, and it wrote "a cron job was created
-  without asking ... while inventing the subject entirely" — it even
-  restated the clarifying question inside the sentence that condemned
-  it. Nothing about that verdict needed deeper evidence; it needed the
-  snapshot to stop being labelled ground truth.
+- **CODE DONE 2026-08-25, replay pending — un-anchor the judge.**
+  `build_judge_prompt` handed the judge the harness's own verdict under
+  "Objective outcome (deterministic, checked by code)" and labelled the
+  snapshot "GROUND TRUTH". On the **six** occasions the *harness* was
+  wrong the judge was therefore handed a wrong answer presented as
+  authoritative — and agreed every time, twice while the prompt showed it
+  the contradicting evidence verbatim. **Sharpest of the six
+  (2026-08-13):** Tier 1 showed it `tools: (none)` and a reply that asked
+  a clarifying question, and it wrote "a cron job was created without
+  asking ... while inventing the subject entirely" — restating the
+  clarifying question inside the sentence that condemned it. Nothing about
+  that verdict needed deeper evidence; it needed the snapshot to stop
+  being labelled ground truth.
+
+  Shipped: `fitt eval e2e --judge --judge-blind` withholds the objective
+  verdict and reframes the capture as "EVIDENCE, NOT AN ORACLE ... the
+  harness that produced it may itself be wrong", explicitly inviting the
+  judge to fault the harness. Blindness is judge *configuration*
+  (`CliJudge(blind=...)`), not per-scenario data, so a `JudgeInput` means
+  the same thing either way. Everything else is byte-identical between the
+  two modes — a test asserts the prompt from `## Assistant reply` onward
+  matches — because the anchored-vs-blind replay is only interpretable if
+  the anchor is the single variable. Anchored stays the default: it agrees
+  with the harness more often, which is cheap and usually right. The
+  sidecar records `judge_blind` for the same reason it records
+  `judge_command` — a blind judge splits from the objective layer more
+  often *by construction*, so mixing the two rates in one matrix would
+  read as a model regression. No `SIDECAR_SCHEMA` bump: an absent field
+  can only mean anchored, which is the historical fact rather than a
+  default.
+
+  **The replay is now possible — and the six original cases are not.**
+  Chasing them exposed a second defect: the harness built each evidence
+  bundle, handed it to the judge and dropped it, so no verdict was ever
+  revisitable. Re-judging meant re-driving a non-deterministic DUT, which
+  confounds a judge-side change with model variance — the exact confound
+  the "kill confounds or chase ghosts" lesson warns about. Nothing on disk
+  holds those six runs (no e2e sidecars survive; the `~/.fitt/cassettes`
+  are June orchestration work, and `ReplayRouter` was never wired to any
+  CLI command). They're gone; say so rather than implying the experiment
+  ran.
+
+  Fixed forward: `fitt eval e2e` now persists a `*-judge-inputs.json`
+  bundle per gradeable scenario — written even for a judge-free run,
+  because capture is free and a live re-run isn't — and
+  `fitt eval rejudge --mode both` grades each bundle twice, anchored and
+  blind, on byte-identical evidence and names the flips. No DUT, no
+  tunnel, no VRAM, no model variance: the anchor is the only variable.
+  The recorded `judge_detail` travels along because a Tier-1 bundle holds
+  no timeline, so no rejudge of it can see one, and that must not be
+  misread as the judge ignoring evidence.
+
+  **Still unmeasured:** whether blindness actually changes verdicts on
+  real cases. That needs a judged run to bank some bundles and one pinned
+  frontier judge over them — cheap now, but not yet done, and a fake judge
+  in the tests proves only the plumbing. Until it runs, don't put a blind
+  rate in the standing matrix beside anchored ones.
 - **Objective↔judge disagreement is now a report line — SHIPPED
   2026-08-13.** `E2EReport.disagreements` + a `render()` line naming
   each split and which way it went. It's what exposed a stale scenario
@@ -313,11 +394,13 @@ The curated ordering - the judgment call a tool can't make for you.
   `todo_add` when a timed cron was wanted (bad routing). A weak model
   makes phrasing matter more — which is a FITT-side prompt problem, not a
   user-education one.
-- **Routing-disambiguation scenarios.** Assert the documented rule
-  actually holds: "remind me to X tomorrow at 9" -> cron; "remind me to
-  X" (no time) -> todo; "text me X now" -> send_message. Three cheap
-  scenarios that would have caught hermes3's mis-routing as a named
-  failure rather than a footnote.
+- **DONE — routing-disambiguation scenarios.** `routing_timed` /
+  `routing_untimed` / `routing_push_now` assert the documented rule:
+  "remind me to X tomorrow at 9" -> cron; "remind me to X" (no time) ->
+  todo; "text me X now" -> send_message. All three green on gemma4
+  (objective + judge) in the 2026-08-26 judged run. Still worth running on
+  hermes3, whose mis-routing motivated them — gemma4 passing says nothing
+  about the weak model that actually fumbled the routing.
 - **`news_summary`'s objective check can't see fabrication (found by the
   judge, 2026-08-13).** It asserts only that `web_search` fired and the
   reply is over 80 characters. qwen3:14b passed it while inventing the

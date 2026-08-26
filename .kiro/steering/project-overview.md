@@ -145,6 +145,12 @@ Key documents (read in this order when context needed):
   for phases 2-10
 - `FITT_PRD.md` - original product requirements
 - `docs/quickstart.md` - the one install doc, end-to-end
+- `docs/observed-issues.md` - live-use findings, newest first. Also
+  the record of *falsified* explanations (the gemma4 stub-template
+  red herring, hand-rolled per-model prompt templates,
+  "orchestration buys gemma4 nothing"). Check here before proposing
+  a cause for model misbehaviour; several obvious ones are already
+  dead.
 - `.kiro/specs/phase<N>-<name>/` - active spec when working on a
   phase, three files: `requirements.md`, `design.md`, `tasks.md`
 
