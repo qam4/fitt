@@ -126,6 +126,15 @@ excluded from both rates"*, but its per-scenario block reads
 get read from, and a FAIL for something never run is exactly the kind of
 line that gets cited later as a result.
 
+**Fixed same day**: `**NOT RUN** (unsupported|inconclusive)`, rendered by a
+new `objective_label()` sitting next to `result_status()` so the markdown
+and the JSON sidecar share one vocabulary. Worth noting *why* it moved out
+of the report loop: nothing in the test suite drives the `eval e2e` CLI —
+it needs a live DUT and is a dev driver, not a CI gate — so an inline fix
+would have shipped unverified. As a pure function the distinction is
+unit-testable, which is the cheap way to cover a rendering that otherwise
+has no harness.
+
 ### Incidental
 
 - The routing triangle (`routing_timed` / `routing_untimed` /

@@ -1948,6 +1948,7 @@ def eval_e2e_cmd(
         aggregate,
         ensure_distinct_judge,
         judge_inputs_to_dict,
+        objective_label,
         report_to_dict,
         run_scenario,
     )
@@ -2231,7 +2232,7 @@ def eval_e2e_cmd(
         lines += [
             f"### {r.scenario}",
             "",
-            f"- objective: **{'PASS' if r.outcome.passed else 'FAIL'}** — {r.outcome.reason}",
+            f"- objective: {objective_label(r)} — {r.outcome.reason}",
         ]
         if r.verdict.judged:
             score = f"{r.verdict.score:.2f}" if r.verdict.score is not None else "n/a"

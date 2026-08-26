@@ -761,6 +761,50 @@ def test_an_unrecorded_mode_is_labelled_not_assumed_flat() -> None:
     assert UNRECORDED_MODE != "flat"
 
 
+async def test_a_scenario_that_never_ran_is_not_labelled_fail() -> None:
+    """The report contradicted itself (2026-08-26): the summary excluded
+    `planner_elects_a_plan` as "not run", the per-scenario detail below said
+    `objective: **FAIL**`, and the detail is the half that gets quoted."""
+    from gateway.e2e_eval import objective_label
+
+    unsupported = await run_scenario(
+        _scenario(name="planner_elects_a_plan", requires_tools=("memory_search",)),
+        dispatch=_dispatch("x"),
+        snapshot=_snapshot({}),
+        available_tools=[],
+    )
+    undecided = await run_scenario(
+        _scenario(
+            name="cross_session",
+            assert_fn=lambda t: OutcomeResult(False, "planted fact missing", inconclusive=True),
+        ),
+        dispatch=_dispatch("x"),
+        snapshot=_snapshot({}),
+    )
+
+    assert objective_label(unsupported) == "**NOT RUN** (unsupported)"
+    assert objective_label(undecided) == "**NOT RUN** (inconclusive)"
+    assert "FAIL" not in objective_label(unsupported)
+    assert "FAIL" not in objective_label(undecided)
+
+
+async def test_a_scored_result_still_labels_pass_and_fail() -> None:
+    """The relabelling must not swallow real verdicts."""
+    from gateway.e2e_eval import objective_label
+
+    passed = await run_scenario(
+        _scenario(name="todo"), dispatch=_dispatch("ok"), snapshot=_snapshot({})
+    )
+    failed = await run_scenario(
+        _scenario(name="todo", assert_fn=lambda t: OutcomeResult(False, "nope")),
+        dispatch=_dispatch("ok"),
+        snapshot=_snapshot({}),
+    )
+
+    assert objective_label(passed) == "**PASS**"
+    assert objective_label(failed) == "**FAIL**"
+
+
 async def test_judge_inputs_sidecar_omits_ungradeable_scenarios() -> None:
     """A rejudge must not be able to manufacture a model verdict for a run
     the original deliberately refused to score."""

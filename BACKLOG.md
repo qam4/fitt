@@ -78,11 +78,16 @@ The curated ordering - the judgment call a tool can't make for you.
   measurement, not a regression: the scenario was passing a reply that
   didn't do what the scenario tests.
   _(detail: [observed-issues 2026-08-26](docs/observed-issues.md))_
-- **A skipped scenario renders as `objective: FAIL` in the report (same
-  run).** The summary correctly excludes `planner_elects_a_plan` as not run,
-  but its per-scenario block says FAIL. Cosmetic, and this report is what
-  findings get read from, so a FAIL for something never run will eventually
-  be cited as a result.
+- **DONE 2026-08-26 — a scenario that never ran no longer renders as
+  `objective: FAIL`.** The summary correctly excluded
+  `planner_elects_a_plan` as not run while the per-scenario block below said
+  FAIL: one report contradicting itself, and the detail is the half that
+  gets quoted. Now `**NOT RUN** (unsupported|inconclusive)`, via
+  `objective_label()` next to `result_status()` so the markdown and the JSON
+  sidecar share one vocabulary and can't drift. Pulled out of the report
+  loop rather than fixed inline because nothing drives the `eval e2e` CLI in
+  tests (it needs a live DUT), so inline it would have shipped unverified —
+  as a pure function the distinction is unit-testable.
 - **DONE 2026-08-19 — `<|tool_response>` no longer reaches the user.**
   Stripped in `extract_assistant_text`, the one funnel every non-streaming
   reply passes through. Delimiter shapes only, so prose and code blocks are

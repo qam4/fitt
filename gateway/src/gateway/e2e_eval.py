@@ -698,6 +698,25 @@ def result_status(result: E2EResult) -> str:
     return "scored"
 
 
+def objective_label(result: E2EResult) -> str:
+    """The markdown label for a result's objective outcome.
+
+    A scenario that never ran has no objective verdict, so it must not
+    render as ``**FAIL**``. It did (2026-08-26): the summary correctly said
+    ``planner_elects_a_plan`` was "not run and excluded from both rates"
+    while the per-scenario detail below it said FAIL — one report
+    contradicting itself, and the detail is the half people quote.
+
+    Lives here rather than inline in the report loop so it shares
+    :func:`result_status`' vocabulary (the markdown and the JSON sidecar
+    can't drift) and so the distinction is unit-testable without driving
+    the whole ``fitt eval e2e`` command against a live DUT."""
+    status = result_status(result)
+    if status == "scored":
+        return f"**{'PASS' if result.outcome.passed else 'FAIL'}**"
+    return f"**NOT RUN** ({status})"
+
+
 UNPINNED_JUDGE = "unpinned"
 """Recorded when the judge command names no model, so the run used
 whatever the CLI's default resolves to. Such a verdict can't be compared
