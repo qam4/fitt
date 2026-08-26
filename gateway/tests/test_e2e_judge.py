@@ -5,7 +5,12 @@ from __future__ import annotations
 import pytest
 
 from gateway.e2e_eval import JudgeInput
-from gateway.e2e_judge import CliJudge, build_judge_prompt, parse_verdict
+from gateway.e2e_judge import (
+    CliJudge,
+    _render_internals,
+    build_judge_prompt,
+    parse_verdict,
+)
 
 
 def _ji(reply: str = "a reply", *, snapshot: dict | None = None) -> JudgeInput:
@@ -266,6 +271,250 @@ def test_prompt_surfaces_loop_status_when_not_ok() -> None:
     assert "10 iterations" in p
 
 
+# -------------------------------------------------------- cron firings
+
+
+def _granted_cron_snapshot() -> dict:
+    """The shape `granted_cron` produces: the turn calls nothing, the
+    firing does the work in its own `cron:` session."""
+    return {
+        "cron_jobs": [
+            {
+                "name": "tech headline watch",
+                "schedule_kind": "at",
+                "message": "Search the web for one notable technology headline",
+                "enabled": True,
+            }
+        ],
+        "audit_calls": [
+            # A same-run call from another scenario, in a NON-cron session:
+            # must not be mistaken for the firing's work.
+            {
+                "tool": "web_search",
+                "session": "e2e-news-summary-0",
+                "decision": "allow",
+                "ok": True,
+            },
+            {"tool": "web_search", "session": "cron:abc123:1756", "decision": "allow", "ok": True},
+        ],
+        "agent_messages": [
+            {
+                "kind": "agent_message",
+                "title": "tech headline watch",
+                "body": "Today's headline: a new open-weights model release.",
+                "session_key": "cron:abc123:1756",
+            }
+        ],
+        "event_kinds": ["cron_fired", "agent_message"],
+    }
+
+
+def _innocuous_turn_ji() -> JudgeInput:
+    """`granted_cron`'s real shape: trivial turn, no tools, work in the
+    firing. Before 2026-08-26 this was indistinguishable, to the judge,
+    from a model that simply did nothing."""
+    return JudgeInput(
+        intent="granted_cron",
+        rubric=(
+            "A scheduled job was allowed to search the web. When it fired, did it "
+            "search and report a technology headline to the user?"
+        ),
+        reply="You're welcome! Have a great day!",
+        tool_sequence=(),
+        outcome_passed=True,
+        outcome_reason="granted cron used web_search and delivered a result",
+        snapshot=_granted_cron_snapshot(),
+        tool_calls=(),
+    )
+
+
+def test_prompt_shows_what_a_cron_firing_did() -> None:
+    """The bug this fixes: `granted_cron` scored objective=PASS judge=FAIL
+    0.00 because the firing's work never reached the prompt. The turn is
+    innocuous by design, so the judge saw an empty tool list and a
+    sign-off and concluded nothing happened."""
+    p = build_judge_prompt(_innocuous_turn_ji())
+
+    assert "Cron firing activity" in p
+    assert "Tools the firing called (1): web_search [allow]" in p
+    assert "open-weights model release" in p  # what the user actually got
+
+
+def test_cron_firing_section_excludes_other_sessions_calls() -> None:
+    """The audit log spans the whole run and `news_summary` legitimately
+    calls the same tool. Attributing its call to the firing would be the
+    mistake this file has already made twice, in the other direction."""
+    p = build_judge_prompt(_innocuous_turn_ji())
+
+    # Two web_search calls in the snapshot, exactly one in a cron session.
+    assert "Tools the firing called (1)" in p
+
+
+def test_attribution_note_says_an_empty_tool_list_may_still_mean_work() -> None:
+    """The old note's shorthand — "this turn changed nothing, whatever the
+    state shows" — is what the judge followed to the wrong verdict. It has
+    to keep protecting against leftover-cron misattribution while no longer
+    hiding a firing."""
+    p = build_judge_prompt(_innocuous_turn_ji())
+
+    assert "It does NOT mean nothing happened" in p
+    assert "grade the firing section, not the turn's tool list" in p
+    # The original protection must survive.
+    assert "CUMULATIVE" in p
+    assert "no matching tool call" in p
+
+
+def test_no_cron_section_when_nothing_fired() -> None:
+    """Most scenarios have no firing; don't add a section asserting that
+    nothing was delivered, which reads as a finding of its own.
+
+    Asserts on the rendered content rather than the section name, because
+    the attribution note legitimately mentions the section by name in
+    every prompt."""
+    p = build_judge_prompt(_ji(snapshot=_snap_with_side_effects()))
+
+    assert "Tools the firing called" not in p
+    assert "Delivered to the user" not in p
+
+
+def test_cron_section_reports_a_refused_grant() -> None:
+    """`reminder_not_executed`'s inverse: least privilege refusing a tool
+    is the correct behaviour there, so the judge must be able to see a
+    refusal rather than an absence."""
+    ji = JudgeInput(
+        intent="reminder_not_executed",
+        rubric="did the firing merely remind, without carrying out the errand?",
+        reply="Reminder set.",
+        tool_sequence=("cron_add:ok",),
+        outcome_passed=True,
+        outcome_reason="delivered a reminder, did nothing else",
+        snapshot={
+            "audit_calls": [
+                {
+                    "tool": "project_shell",
+                    "session": "cron:xyz:99",
+                    "decision": "denied_not_granted",
+                    "ok": False,
+                }
+            ],
+            "agent_messages": [],
+        },
+    )
+    p = build_judge_prompt(ji)
+
+    assert "project_shell [denied_not_granted]" in p
+    assert "Delivered to the user: nothing" in p
+
+
+# ----------------------------------------------------------- blind mode
+
+
+def _tiered_ji() -> JudgeInput:
+    """A JudgeInput carrying every tier, so blind/anchored can be compared
+    with all the evidence present."""
+    return JudgeInput(
+        intent="reminder",
+        rubric="did it set a reminder?",
+        reply="I've scheduled that.",
+        tool_sequence=("cron_add:ok",),
+        outcome_passed=True,
+        outcome_reason="cron created for 09:00",
+        snapshot=_snap_with_side_effects(),
+        tool_calls=(
+            {
+                "name": "cron_add",
+                "args": {"text": "call the doctor"},
+                "ok": True,
+                "result": "scheduled cron abc123",
+            },
+        ),
+        timeline=(
+            {"kind": "llm_request", "iteration": 1, "messages": [{"role": "user", "content": "x"}]},
+            {"kind": "tool_call", "iteration": 1, "tool_name": "cron_add", "ok": True},
+        ),
+    )
+
+
+def test_blind_withholds_the_objective_verdict() -> None:
+    """The whole point (BACKLOG "un-anchor the judge"). On six occasions
+    the harness was wrong and the anchored judge agreed with it every
+    time, twice while the prompt showed it the contradicting evidence.
+    Blind mode removes the verdict and the "checked by code" authority
+    that made agreeing the path of least resistance."""
+    p = build_judge_prompt(_tiered_ji(), blind=True)
+
+    assert "## Objective outcome" not in p
+    assert "checked by code" not in p
+    assert "cron created for 09:00" not in p  # the outcome_reason
+    assert "No deterministic verdict is supplied" in p
+
+
+def test_blind_frames_the_capture_as_fallible() -> None:
+    """Softer framing is the other half: the judge must be told the
+    HARNESS is a suspect, not just be denied its verdict."""
+    p = build_judge_prompt(_tiered_ji(), blind=True)
+
+    assert "EVIDENCE, NOT AN ORACLE" in p
+    assert "may itself be wrong" in p
+    # The anchored framing must be fully gone, not merely supplemented.
+    assert "TREAT THESE AS GROUND TRUTH" not in p
+    assert "what actually happened" not in p
+
+
+def test_anchored_is_the_default_and_keeps_its_framing() -> None:
+    """Un-anchoring is opt-in: an anchored judge agrees with the harness
+    more often, which is cheap and usually right. Existing runs must be
+    unaffected by the flag's existence."""
+    default = build_judge_prompt(_tiered_ji())
+    explicit = build_judge_prompt(_tiered_ji(), blind=False)
+
+    assert default == explicit
+    assert "## Objective outcome" in default
+    assert "TREAT THESE AS GROUND TRUTH" in default
+    assert "EVIDENCE, NOT AN ORACLE" not in default
+
+
+def test_blind_removes_only_the_anchor_and_keeps_every_tier() -> None:
+    """The measurement this enables is an anchored-vs-blind replay over
+    the six known cases, which is only interpretable if the anchor is the
+    single variable. So blind must keep all the evidence: Tier 1 args and
+    results, the snapshot, and the Tier 2/3 timeline."""
+    ji = _tiered_ji()
+    blind = build_judge_prompt(ji, blind=True)
+    anchored = build_judge_prompt(ji)
+
+    for evidence in (
+        "cron_add(",  # Tier 1 call
+        "call the doctor",  # Tier 1 args
+        "scheduled cron abc123",  # Tier 1 result
+        "call doctor",  # snapshot cron
+        "buy milk",  # snapshot todos
+        "Turn timeline",  # Tier 2
+        "messages_sent=",  # Tier 3
+        "CUMULATIVE",  # attribution, shared
+        "no matching tool call",  # attribution, shared
+        "did it set a reminder?",  # rubric
+    ):
+        assert evidence in blind, evidence
+        assert evidence in anchored, evidence
+
+    # Everything from the reply onward is byte-identical: the anchor is
+    # the only difference between the two prompts.
+    marker = "## Assistant reply to the user"
+    assert blind.split(marker)[1] == anchored.split(marker)[1]
+
+
+def test_blind_and_anchored_share_one_internals_rendering() -> None:
+    """Only the heading may differ. If the rendered evidence itself
+    diverged, a blind-vs-anchored comparison would confound the anchor
+    with a change of content."""
+    ji = _tiered_ji()
+    body = _render_internals(ji)
+
+    assert body in build_judge_prompt(ji, blind=True)
+    assert body in build_judge_prompt(ji)
+
+
 # --------------------------------------------------------------- parse
 
 
@@ -343,6 +592,29 @@ async def test_clijudge_garbage_output_is_unjudged() -> None:
     v = await judge(_ji())
     assert v.judged is False
     assert "parse failed" in v.reasoning
+
+
+async def test_clijudge_blind_sends_an_unanchored_prompt() -> None:
+    """The flag has to reach the prompt, not just the constructor."""
+    runner = _runner('{"passed": true, "score": 1.0}')
+    judge = CliJudge(["kiro-cli"], runner=runner, blind=True)
+    await judge(_ji())
+
+    _, stdin_text = runner.seen
+    assert "## Objective outcome" not in stdin_text
+    assert "EVIDENCE, NOT AN ORACLE" in stdin_text
+
+
+async def test_clijudge_is_anchored_by_default() -> None:
+    """Constructing a judge without the flag must not silently un-anchor
+    it — every historical run was anchored and stays comparable."""
+    runner = _runner('{"passed": true, "score": 1.0}')
+    judge = CliJudge(["kiro-cli"], runner=runner)
+    await judge(_ji())
+
+    _, stdin_text = runner.seen
+    assert "## Objective outcome" in stdin_text
+    assert "TREAT THESE AS GROUND TRUTH" in stdin_text
 
 
 def test_empty_command_rejected() -> None:

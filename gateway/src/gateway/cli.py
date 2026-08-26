@@ -1804,6 +1804,24 @@ def eval_all_cmd(timeout_s: float, suite: str, config_file: Path | None) -> None
     ),
 )
 @click.option(
+    "--judge-blind/--no-judge-blind",
+    "judge_blind",
+    default=False,
+    help=(
+        "Withhold the harness's own PASS/FAIL from the judge prompt and "
+        "frame the captured internals as fallible evidence rather than "
+        "ground truth. The judge still sees everything else — tool args "
+        "and results, the timeline, the sent messages — so this removes "
+        "the anchor, not the evidence. Use it when you suspect the "
+        "HARNESS: an anchored judge has agreed with a wrong objective "
+        "verdict every time it was handed one, twice while the prompt "
+        "showed it the contradicting evidence verbatim. Off by default "
+        "(anchored agrees more often, which is cheap and usually right). "
+        "Recorded in the sidecar: blind and anchored verdicts are not "
+        "comparable across runs."
+    ),
+)
+@click.option(
     "--samples",
     type=int,
     default=1,
@@ -1889,6 +1907,7 @@ def eval_e2e_cmd(
     use_judge: bool,
     judge_command: str | None,
     judge_alias: str,
+    judge_blind: bool,
     samples: int,
     tunnel_url: str | None,
     min_objective_rate: float | None,
@@ -1928,6 +1947,7 @@ def eval_e2e_cmd(
         SetupContext,
         aggregate,
         ensure_distinct_judge,
+        judge_inputs_to_dict,
         report_to_dict,
         run_scenario,
     )
@@ -1955,7 +1975,7 @@ def eval_e2e_cmd(
         except ValueError as e:
             _console.print(f"[red]{e}[/red]")
             sys.exit(2)
-        judge = CliJudge(shlex.split(judge_command))
+        judge = CliJudge(shlex.split(judge_command), blind=judge_blind)
 
     if not cfg.secrets or not cfg.secrets.allowed_tokens:
         _console.print("[red]no allowed_tokens in secrets.yaml[/red] — cannot drive the app")
@@ -2259,6 +2279,7 @@ def eval_e2e_cmd(
                 model=getattr(cfg.resolve_alias(dut)[0], "model", None),
                 samples=samples,
                 judge_command=judge_command if use_judge else None,
+                judge_blind=judge_blind if use_judge else False,
                 mode=mode,
             ),
             indent=2,
@@ -2267,12 +2288,195 @@ def eval_e2e_cmd(
     )
     _console.print(f"[cyan]sidecar[/cyan] → {sidecar}")
 
+    # The evidence bundle, kept so a verdict can be revisited without
+    # re-driving the DUT (`fitt eval rejudge`). Written even for a
+    # judge-free run: capture is free, a live re-run is not.
+    inputs_path = out_path.with_name(out_path.stem + "-judge-inputs.json")
+    payload = judge_inputs_to_dict(
+        report,
+        dut=dut,
+        model=getattr(cfg.resolve_alias(dut)[0], "model", None),
+        mode=mode,
+        judge_detail=judge_detail,
+    )
+    inputs_path.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
+    _console.print(
+        f"[cyan]judge inputs[/cyan] → {inputs_path} "
+        f"({len(payload['inputs'])} gradeable scenario(s); "
+        f"re-judge with `fitt eval rejudge`)"
+    )
+
     if min_objective_rate is not None and report.objective_rate < min_objective_rate:
         _console.print(
             f"[red]objective pass-rate below threshold[/red] "
             f"{report.objective_rate * 100:.0f}% < {min_objective_rate * 100:.0f}%"
         )
         sys.exit(1)
+
+
+@eval_group.command("rejudge")
+@click.option(
+    "--inputs",
+    "inputs_path",
+    required=True,
+    type=click.Path(path_type=Path, exists=True, dir_okay=False),
+    help="A *-judge-inputs.json written by `fitt eval e2e`.",
+)
+@click.option(
+    "--judge-command",
+    required=True,
+    help=(
+        "Headless judge command (argv, shell-split), same contract as "
+        "`fitt eval e2e --judge-command`. PIN THE MODEL: on 'auto' the "
+        "grader drifts between runs, which is fatal here because the "
+        "whole point is comparing two gradings."
+    ),
+)
+@click.option(
+    "--judge-alias",
+    default="cli-judge",
+    help="Label for the judge; must differ from the recorded DUT.",
+)
+@click.option(
+    "--mode",
+    type=click.Choice(["anchored", "blind", "both"]),
+    default="both",
+    help=(
+        "Which framing to grade under. 'both' is the experiment: grade "
+        "each case twice on byte-identical evidence, once handed the "
+        "harness's verdict and once not, and report where the two differ."
+    ),
+)
+@click.option(
+    "--scenario",
+    "only",
+    multiple=True,
+    help="Re-judge only these scenarios (repeatable). Default: all.",
+)
+def eval_rejudge_cmd(
+    inputs_path: Path,
+    judge_command: str,
+    judge_alias: str,
+    mode: str,
+    only: tuple[str, ...],
+) -> None:
+    """Re-grade a saved run's evidence without touching the DUT.
+
+    The judged e2e harness used to hand each evidence bundle to the judge
+    and drop it, so a verdict was a one-shot: revisiting it meant
+    re-driving a non-deterministic model, which confounds a judge-side
+    change with model variance. `fitt eval e2e` now persists the bundles,
+    and this command grades them again — no model, no tunnel, no VRAM.
+
+    With `--mode both` this answers the question un-anchoring was built
+    for: does withholding the harness's own PASS/FAIL change the verdict?
+    An anchored judge has agreed with a wrong objective verdict every time
+    it was handed one, so any case where blind and anchored disagree is a
+    place the anchor was doing the deciding.
+
+    Note the tier ceiling: a bundle captured at `--judge-detail standard`
+    holds no timeline, so no rejudge of it can see one. The recorded
+    `judge_detail` says which tier you have.
+    """
+    import asyncio
+    import shlex
+
+    from .e2e_eval import JUDGE_INPUTS_SCHEMA, JudgeInput, ensure_distinct_judge
+    from .e2e_judge import CliJudge
+
+    payload = json.loads(inputs_path.read_text(encoding="utf-8"))
+    schema = payload.get("schema")
+    if schema != JUDGE_INPUTS_SCHEMA:
+        _console.print(
+            f"[red]judge-inputs schema {schema!r} != expected "
+            f"{JUDGE_INPUTS_SCHEMA}[/red] — written by a different build; "
+            "re-run `fitt eval e2e` rather than risk grading against a "
+            "changed contract"
+        )
+        sys.exit(2)
+
+    recorded_dut = str(payload.get("dut", "(unknown)"))
+    try:
+        ensure_distinct_judge(recorded_dut, judge_alias)
+    except ValueError as e:
+        _console.print(f"[red]{e}[/red]")
+        sys.exit(2)
+
+    inputs = [JudgeInput.from_dict(d) for d in payload.get("inputs", [])]
+    if only:
+        wanted = set(only)
+        inputs = [ji for ji in inputs if ji.intent in wanted]
+    if not inputs:
+        _console.print("[yellow]no judge inputs to re-judge[/yellow]")
+        return
+
+    detail = payload.get("judge_detail")
+    has_timeline = any(ji.timeline for ji in inputs)
+    _console.print(
+        f"re-judging [cyan]{len(inputs)}[/cyan] case(s) from "
+        f"{inputs_path.name} — DUT {recorded_dut}, captured at detail "
+        f"{detail!r}, timeline {'present' if has_timeline else 'absent'}"
+    )
+
+    modes = ["anchored", "blind"] if mode == "both" else [mode]
+    judges = {m: CliJudge(shlex.split(judge_command), blind=(m == "blind")) for m in modes}
+
+    async def _run() -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for ji in inputs:
+            row: dict[str, Any] = {"scenario": ji.intent, "objective": ji.outcome_passed}
+            for m in modes:
+                row[m] = await judges[m](ji)
+            rows.append(row)
+        return rows
+
+    rows = asyncio.run(_run())
+
+    def _cell(v: Any) -> str:
+        if not v.judged:
+            return "[dim]unjudged[/dim]"
+        return "[green]pass[/green]" if v.passed else "[red]fail[/red]"
+
+    table = Table(title=f"Re-judged — {recorded_dut}")
+    table.add_column("Scenario", style="cyan")
+    table.add_column("Objective", justify="center")
+    for m in modes:
+        table.add_column(m.capitalize(), justify="center")
+    if mode == "both":
+        table.add_column("Flipped", justify="center")
+
+    flips: list[str] = []
+    for row in rows:
+        cells = [row["scenario"], "pass" if row["objective"] else "fail"]
+        cells += [_cell(row[m]) for m in modes]
+        if mode == "both":
+            a, b = row["anchored"], row["blind"]
+            flipped = a.judged and b.judged and a.passed != b.passed
+            if flipped:
+                flips.append(row["scenario"])
+            cells.append("[yellow]yes[/yellow]" if flipped else "-")
+        table.add_row(*cells)
+    _console.print(table)
+
+    if mode == "both":
+        if flips:
+            _console.print(
+                f"[yellow]{len(flips)} verdict(s) changed when the anchor was "
+                f"removed:[/yellow] {', '.join(flips)} — the anchor was "
+                "deciding these, so treat the anchored verdict as suspect"
+            )
+            for row in rows:
+                if row["scenario"] in flips:
+                    _console.print(
+                        f"  [cyan]{row['scenario']}[/cyan] blind reasoning: "
+                        f"{row['blind'].reasoning[:300]}"
+                    )
+        else:
+            _console.print(
+                "no verdict changed when the anchor was removed. On this "
+                "sample the anchor wasn't doing the deciding — note it is a "
+                "sample, so this is weak evidence of absence, not proof"
+            )
 
 
 @eval_group.command("contracts")

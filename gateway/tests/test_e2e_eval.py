@@ -109,6 +109,57 @@ async def test_judge_off_yields_unjudged_but_complete() -> None:
     assert res.verdict.judged is False
 
 
+async def test_judge_input_is_captured_even_with_no_judge() -> None:
+    """The point of persisting it: a cheap judge-free run should still be
+    re-judgeable afterwards, so discovering you want a verdict doesn't
+    cost a second live run against a non-deterministic model."""
+    res = await run_scenario(
+        _scenario(rubric="judge me"),
+        dispatch=_dispatch("ok", ("cron_add:ok",)),
+        snapshot=_snapshot({"k": 1}),
+    )
+
+    assert res.verdict.judged is False  # no judge was wired
+    assert res.judge_input is not None
+    assert res.judge_input.rubric == "judge me"
+    assert res.judge_input.reply == "ok"
+    assert res.judge_input.tool_sequence == ("cron_add:ok",)
+    # The objective verdict travels with it, so a later blind re-judge can
+    # still be compared against what the harness concluded.
+    assert res.judge_input.outcome_passed is True
+
+
+async def test_no_rubric_means_no_judge_input() -> None:
+    """Nothing to grade, so nothing to keep — an empty bundle would invite
+    a rejudge that can only produce a meaningless verdict."""
+    res = await run_scenario(_scenario(), dispatch=_dispatch("ok"), snapshot=_snapshot({}))
+
+    assert res.judge_input is None
+
+
+async def test_unsupported_and_inconclusive_carry_no_judge_input() -> None:
+    """Both say something about the deployment or the run, not the model.
+    Keeping their evidence would let a rejudge manufacture a model verdict
+    the original run deliberately refused to make."""
+    unsupported = await run_scenario(
+        _scenario(rubric="r", requires_tools=("memory_search",)),
+        dispatch=_dispatch("x"),
+        snapshot=_snapshot({}),
+        available_tools=[],
+    )
+    undecided = await run_scenario(
+        _scenario(
+            rubric="r",
+            assert_fn=lambda t: OutcomeResult(False, "planted fact missing", inconclusive=True),
+        ),
+        dispatch=_dispatch("x"),
+        snapshot=_snapshot({}),
+    )
+
+    assert unsupported.judge_input is None
+    assert undecided.judge_input is None
+
+
 async def test_judge_error_is_isolated() -> None:
     async def _boom(ji: JudgeInput) -> JudgeVerdict:
         raise RuntimeError("judge exploded")
@@ -708,3 +759,90 @@ def test_an_unrecorded_mode_is_labelled_not_assumed_flat() -> None:
 
     assert _sidecar()["mode"] == UNRECORDED_MODE
     assert UNRECORDED_MODE != "flat"
+
+
+async def test_judge_inputs_sidecar_omits_ungradeable_scenarios() -> None:
+    """A rejudge must not be able to manufacture a model verdict for a run
+    the original deliberately refused to score."""
+    from gateway.e2e_eval import judge_inputs_to_dict
+
+    gradeable = await run_scenario(
+        _scenario(name="todo", rubric="r"),
+        dispatch=_dispatch("added"),
+        snapshot=_snapshot({}),
+    )
+    no_rubric = await run_scenario(
+        _scenario(name="chitchat"), dispatch=_dispatch("hi"), snapshot=_snapshot({})
+    )
+    unsupported = await run_scenario(
+        _scenario(name="memory_recall", rubric="r", requires_tools=("memory_search",)),
+        dispatch=_dispatch("x"),
+        snapshot=_snapshot({}),
+        available_tools=[],
+    )
+
+    payload = judge_inputs_to_dict(
+        aggregate([gradeable, no_rubric, unsupported]),
+        dut="fitt-ec2-gemma4",
+        judge_detail="standard",
+    )
+
+    assert [i["intent"] for i in payload["inputs"]] == ["todo"]
+    # The capture tier is recorded: a bundle taken at Tier 1 has no
+    # timeline, so a later rejudge can't see one however it's invoked, and
+    # that must not read as the judge ignoring evidence.
+    assert payload["judge_detail"] == "standard"
+    assert payload["dut"] == "fitt-ec2-gemma4"
+
+
+def test_judge_input_round_trips_through_json() -> None:
+    """The artifact's whole value is that re-judging sees *byte-identical*
+    evidence, not merely equivalent evidence. A lossy round-trip would
+    reintroduce the confound it exists to remove."""
+    import json
+
+    from gateway.e2e_eval import JudgeInput
+
+    ji = JudgeInput(
+        intent="reminder",
+        rubric="did it set one?",
+        reply="done",
+        tool_sequence=("cron_add:ok",),
+        outcome_passed=True,
+        outcome_reason="cron created",
+        snapshot={"cron_jobs": [{"name": "r", "enabled": True}], "todos_text": "- [x] x"},
+        tool_calls=({"name": "cron_add", "args": {"text": "t"}, "ok": True, "result": "id1"},),
+        loop_status="ok",
+        error=None,
+        timeline=({"kind": "llm_request", "iteration": 1},),
+    )
+
+    assert JudgeInput.from_dict(json.loads(json.dumps(ji.to_dict()))) == ji
+
+
+def test_judge_input_from_dict_tolerates_missing_optionals() -> None:
+    """A sidecar from an older build must still load: the required fields
+    are exactly those a verdict cannot be formed without."""
+    from gateway.e2e_eval import JudgeInput
+
+    ji = JudgeInput.from_dict({"intent": "i", "rubric": "r", "reply": "x", "outcome_passed": False})
+
+    assert ji.tool_sequence == () and ji.tool_calls == () and ji.timeline == ()
+    assert ji.snapshot == {} and ji.loop_status == "ok" and ji.error is None
+
+
+def test_sidecar_records_whether_the_judge_was_blind() -> None:
+    """A blind judge isn't handed the objective verdict, so it agrees with
+    the objective layer less often *by construction*. Mixing the two
+    judge-rates in one matrix would read as a model regression, so the
+    mode has to travel with the number — same argument as judge_command."""
+    assert _sidecar(judge_blind=True)["judge_blind"] is True
+    assert _sidecar(judge_blind=False)["judge_blind"] is False
+
+
+def test_an_absent_judge_blind_defaults_to_anchored() -> None:
+    """Unlike `mode`, defaulting is sound here rather than an assumption:
+    a sidecar written before the flag existed *could only* have been
+    anchored, so False is the historical fact, not a guess. That's why
+    this field needs no SIDECAR_SCHEMA bump."""
+    assert _sidecar()["judge_blind"] is False

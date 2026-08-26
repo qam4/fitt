@@ -176,6 +176,56 @@ class JudgeInput:
     asks for the deeper detail level — it's the evidence needed to
     diagnose *why* a loop misbehaved, at the cost of prompt size."""
 
+    def to_dict(self) -> dict[str, Any]:
+        """Serialise for the judge-inputs sidecar.
+
+        Why this exists: the judge input used to be built inside
+        :func:`run_scenario`, handed to the judge, and dropped. So a
+        verdict could never be revisited — re-judging a run meant
+        re-driving a non-deterministic DUT, which confounds any
+        judge-side change with model variance. That is why the six known
+        cases where an anchored judge rubber-stamped a wrong harness
+        verdict are unrecoverable: nothing ever wrote them down.
+
+        Persisted, the evidence becomes *byte-identical* across
+        re-judgements rather than merely reproducible, so an
+        anchored-vs-blind comparison has the anchor as its only
+        variable."""
+        return {
+            "intent": self.intent,
+            "rubric": self.rubric,
+            "reply": self.reply,
+            "tool_sequence": list(self.tool_sequence),
+            "outcome_passed": self.outcome_passed,
+            "outcome_reason": self.outcome_reason,
+            "snapshot": self.snapshot,
+            "tool_calls": [dict(c) for c in self.tool_calls],
+            "loop_status": self.loop_status,
+            "error": self.error,
+            "timeline": [dict(e) for e in self.timeline],
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> JudgeInput:
+        """Rehydrate a persisted judge input.
+
+        Tolerant of missing optional keys so a sidecar written by an
+        older build still loads: the required fields are the ones a
+        verdict cannot be formed without."""
+        return cls(
+            intent=str(d["intent"]),
+            rubric=str(d["rubric"]),
+            reply=str(d["reply"]),
+            tool_sequence=tuple(d.get("tool_sequence") or ()),
+            outcome_passed=bool(d["outcome_passed"]),
+            outcome_reason=str(d.get("outcome_reason", "")),
+            snapshot=dict(d.get("snapshot") or {}),
+            tool_calls=tuple(dict(c) for c in (d.get("tool_calls") or ())),
+            loop_status=str(d.get("loop_status", "ok")),
+            error=d.get("error"),
+            timeline=tuple(dict(e) for e in (d.get("timeline") or ())),
+        )
+
 
 @dataclass(frozen=True)
 class JudgeVerdict:
@@ -299,6 +349,18 @@ class E2EResult:
     :attr:`OutcomeResult.inconclusive`). Also excluded from the rates
     and from judging."""
 
+    judge_input: JudgeInput | None = None
+    """The evidence bundle a judge would grade, kept so the verdict can be
+    revisited later (``fitt eval rejudge``).
+
+    Populated whenever the scenario has a rubric — *including runs with no
+    judge configured*. Building it is free (a dataclass over data already
+    in hand) and a judge-free run is the common case, so capturing it
+    unconditionally means the cheap run you already did is re-judgeable
+    afterwards instead of needing a second, live one. ``None`` for
+    unsupported/inconclusive scenarios and for those with no rubric, which
+    have nothing gradeable."""
+
     @property
     def scored(self) -> bool:
         """Whether this result says anything about the model."""
@@ -375,8 +437,11 @@ async def run_scenario(
             inconclusive=outcome.reason,
         )
 
-    if judge is not None and scenario.rubric:
-        judge_input = JudgeInput(
+    # Built whenever there's a rubric, whether or not a judge is wired:
+    # it is the durable record of what a judge would grade, and keeping
+    # it is what makes a verdict revisitable instead of a one-shot.
+    judge_input = (
+        JudgeInput(
             intent=scenario.name,
             rubric=scenario.rubric,
             reply=run.reply,
@@ -389,6 +454,11 @@ async def run_scenario(
             error=run.error,
             timeline=run.timeline if judge_timeline else (),
         )
+        if scenario.rubric
+        else None
+    )
+
+    if judge is not None and judge_input is not None:
         try:
             verdict = await judge(judge_input)
         except Exception as exc:
@@ -396,7 +466,13 @@ async def run_scenario(
     else:
         verdict = JudgeVerdict.unjudged("judging disabled" if judge is None else "no rubric")
 
-    return E2EResult(scenario=scenario.name, trajectory=traj, outcome=outcome, verdict=verdict)
+    return E2EResult(
+        scenario=scenario.name,
+        trajectory=traj,
+        outcome=outcome,
+        verdict=verdict,
+        judge_input=judge_input,
+    )
 
 
 async def _run_hook(hook: SetupFn, ctx: SetupContext | None, *, label: str) -> str | None:
@@ -506,10 +582,15 @@ class E2EReport:
         that the scenario itself had gone stale, and it was visible only
         by reading the per-scenario lines side by side.
 
-        Note the asymmetry this does *not* cover: the judge is handed the
-        objective verdict as authoritative, so it is biased toward
-        agreement. Silence here is weak evidence (see the un-anchoring
-        item in BACKLOG.md); a hit is strong evidence."""
+        Note the asymmetry this does *not* cover: by default the judge is
+        handed the objective verdict as authoritative, so it is biased
+        toward agreement. Under an anchored judge silence here is weak
+        evidence; a hit is strong evidence. Run
+        ``fitt eval e2e --judge --judge-blind`` to withhold the verdict
+        (:func:`gateway.e2e_judge.build_judge_prompt`) and silence starts
+        to mean something — at the cost that blind and anchored
+        judge-rates can't be compared, which is why the sidecar records
+        which one ran."""
         return [
             r
             for r in self.results
@@ -657,6 +738,7 @@ def report_to_dict(
     model: str | None = None,
     samples: int = 1,
     judge_command: str | None = None,
+    judge_blind: bool = False,
     mode: str | None = None,
     ts: str | None = None,
 ) -> dict[str, Any]:
@@ -667,6 +749,15 @@ def report_to_dict(
     tell "this model was never measured on that scenario" apart from
     "it failed", and records ``judge_command`` because an unpinned judge
     silently invalidates comparisons between runs.
+
+    ``judge_blind`` is recorded for that same reason: a blind judge is not
+    handed the harness's verdict, so it agrees with the objective layer
+    less often *by construction*. Mixing blind and anchored judge-rates in
+    one matrix would read as a model regression, so the mode has to travel
+    with the number. No :data:`SIDECAR_SCHEMA` bump: this adds a field
+    rather than changing one's meaning, and a sidecar written before the
+    flag existed can only have been anchored, so a reader may treat an
+    absent ``judge_blind`` as ``False`` and be historically correct.
 
     ``mode`` is the agent loop that ran (``flat`` / ``planned``). It has
     the same rationale as ``judge_model``: a result is uninterpretable
@@ -682,6 +773,7 @@ def report_to_dict(
         "mode": mode or UNRECORDED_MODE,
         "judge_command": judge_command,
         "judge_model": judge_model_from_command(judge_command),
+        "judge_blind": judge_blind,
         "objective_passed": report.objective_passed,
         "total": report.total,
         "judged": report.judged,
@@ -699,4 +791,47 @@ def report_to_dict(
             }
             for r in report.results
         ],
+    }
+
+
+JUDGE_INPUTS_SCHEMA = 1
+"""Bump when a persisted judge-input field changes meaning, so a stale
+sidecar is rejected rather than silently re-judged against a different
+contract."""
+
+
+def judge_inputs_to_dict(
+    report: E2EReport,
+    *,
+    dut: str,
+    model: str | None = None,
+    mode: str | None = None,
+    judge_detail: str | None = None,
+    ts: str | None = None,
+) -> dict[str, Any]:
+    """Serialise every gradeable scenario's judge input for later re-use.
+
+    This is the artifact that makes ``fitt eval rejudge`` possible: the
+    same evidence can be graded again under a different judge or a
+    different framing, with the DUT out of the loop entirely. Without it,
+    "re-judge that run" means re-driving a non-deterministic model, so any
+    judge-side change is confounded with model variance — the reason the
+    six known anchored-judge failures can't be revisited.
+
+    ``judge_detail`` is recorded because it decided how much evidence was
+    captured: a run taken at Tier 1 has no timeline, so a later rejudge
+    cannot see one however it's invoked. Knowing the tier prevents reading
+    "the judge didn't cite the timeline" as a judge failure when the
+    timeline was never there.
+
+    Scenarios with no rubric, and unsupported/inconclusive ones, carry no
+    judge input and are omitted: there is nothing to grade."""
+    return {
+        "schema": JUDGE_INPUTS_SCHEMA,
+        "dut": dut,
+        "model": model,
+        "mode": mode or UNRECORDED_MODE,
+        "judge_detail": judge_detail,
+        "ts": ts or datetime.now(UTC).isoformat(timespec="seconds"),
+        "inputs": [r.judge_input.to_dict() for r in report.results if r.judge_input is not None],
     }

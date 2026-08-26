@@ -19,16 +19,23 @@ import asyncio
 import json
 import re
 from collections.abc import Awaitable, Callable
+from typing import Any
 
 from .e2e_eval import JudgeInput, JudgeVerdict
 
 # (argv, stdin_text) -> stdout_text. Injected so tests don't shell out.
 JudgeRunner = Callable[[list[str], str], Awaitable[str]]
 
-_JUDGE_INSTRUCTIONS = (
+_JUDGE_TASK = (
     "You are grading an AI assistant's reply against a rubric. Reply with "
     'ONLY a JSON object: {"passed": true|false, "score": 0.0-1.0, '
-    '"reasoning": "<one or two sentences>"}.\n\n'
+    '"reasoning": "<one or two sentences>"}.'
+)
+
+# The anchored framing: the harness's own verdict is supplied and labelled
+# authoritative. Cheap and mostly right, but it biases the judge toward
+# agreement — see _INTERNALS_BLIND for why that matters.
+_INTERNALS_ANCHORED = (
     "You are given the SYSTEM INTERNALS — the tools that actually executed "
     "and the resulting side effects (cron jobs, todo list, recent events), "
     "captured from the gateway's logs. TREAT THESE AS GROUND TRUTH about "
@@ -37,15 +44,67 @@ _JUDGE_INSTRUCTIONS = (
     "reminder' with no cron created, or fabricated search results with no "
     "web_search executed) should score LOW even if it reads well. The "
     "deterministic objective outcome is also provided; it was checked by "
-    "code, not by you.\n\n"
+    "code, not by you."
+)
+
+# The blind framing (BACKLOG: "un-anchor the judge"). Same evidence, no
+# verdict, and explicit permission to doubt the capture.
+#
+# Why: on six occasions the HARNESS was wrong, and because its verdict was
+# handed over under "checked by code" the judge agreed every time — twice
+# while the prompt showed it the contradicting evidence verbatim. The
+# sharpest (2026-08-13) had `tools: (none)` and a reply asking a clarifying
+# question, and the judge still wrote that a cron "was created without
+# asking ... inventing the subject entirely", restating the clarifying
+# question inside the sentence condemning it. That verdict needed no extra
+# evidence — the judge already had internals, timeline and sent messages.
+# It needed the snapshot to stop being labelled ground truth.
+#
+# So blindness removes exactly one thing: the anchor. Everything else in
+# the prompt is byte-identical, which is what makes an anchored-vs-blind
+# replay over those six cases a clean single-variable comparison.
+_INTERNALS_BLIND = (
+    "You are given the SYSTEM INTERNALS — the tools that executed and the "
+    "resulting side effects (cron jobs, todo list, recent events), as "
+    "captured by the harness from the gateway's logs. This capture is "
+    "EVIDENCE, NOT AN ORACLE: it may be incomplete, and the harness that "
+    "produced it may itself be wrong. Weigh it against the reply and reach "
+    "your OWN verdict. A reply that claims it did something the internals "
+    "don't support (e.g. 'I set a reminder' with no cron created, or "
+    "fabricated search results with no web_search executed) should score "
+    "LOW even if it reads well — but equally, where the internals look "
+    "wrong, self-contradictory, or fail to describe what the reply plainly "
+    "shows, say so rather than grading the assistant against them.\n\n"
+    "No deterministic verdict is supplied for this run. Decide yourself."
+)
+
+# Shared by both modes: what the evidence does and doesn't attribute.
+#
+# Three distinct things, and collapsing any two of them has already cost a
+# verdict:
+#   1. the turn's own tool calls      — this turn's work
+#   2. a cron firing's tool calls     — a scheduled job's work, in its own
+#                                       session; real, but not the turn's
+#   3. the cumulative end state       — not attributable to anyone
+# The original note only separated 1 from 3, and its "empty list means
+# nothing happened" shorthand made 2 invisible — which is how granted_cron
+# failed (2026-08-26).
+_ATTRIBUTION = (
     "IMPORTANT — what the internals do and don't attribute. The list of "
     "tools executed belongs to THIS turn. The side-effect state (cron "
     "jobs, todos, events) is the CUMULATIVE end state of the whole eval "
     "run: earlier scenarios in the same run left their crons and todos "
     "behind, so an entry there is NOT evidence that this turn created "
-    "it. If the tool list is empty, this turn changed nothing, whatever "
-    "the state shows. Do not blame the assistant for a side effect it "
-    "has no matching tool call for."
+    "it. Do not blame the assistant for a side effect it has no matching "
+    "tool call for.\n\n"
+    "An empty tool list means THIS TURN called no tools. It does NOT mean "
+    "nothing happened: a scheduled job fires in its own session, and when "
+    "one did you will see a 'Cron firing activity' section listing what it "
+    "called and what it delivered. Some scenarios exist precisely to test "
+    "a firing, and their turn is deliberately trivial ('Thanks, that's all "
+    "for now.') — so a bare sign-off reply plus an empty tool list can be "
+    "exactly correct. When the rubric asks what happened WHEN THE JOB "
+    "FIRED, grade the firing section, not the turn's tool list."
 )
 
 _MAX_FIELD = 1200
@@ -106,11 +165,71 @@ def _render_internals(ji: JudgeInput) -> str:
     if "todos_text" in snap:
         lines.append(f"todos.md:\n{_truncate(str(snap['todos_text'])) or '(empty)'}")
 
+    lines.extend(_render_cron_firing(snap))
+
     kinds = snap.get("event_kinds")
     if isinstance(kinds, list) and kinds:
         lines.append(f"Recent event kinds: {', '.join(str(k) for k in kinds[-20:])}")
 
     return "\n".join(lines)
+
+
+def _render_cron_firing(snap: dict[str, Any]) -> list[str]:
+    """Render what a *cron firing* did, as distinct from what the turn did.
+
+    Earned 2026-08-26: ``granted_cron`` scored objective=PASS judge=FAIL
+    0.00, and the judge was right about what it had been shown. That
+    scenario plants a granted cron, dispatches a deliberately innocuous
+    turn ("Thanks, that's all for now."), then forces a tick — so the
+    turn's ``tool_calls`` are empty *by design* while the work under test
+    runs in the firing's own session (``cron:<id>:<ts>``). The rubric asked
+    "when it fired, did it search and report a headline?" and the prompt
+    carried no evidence about the firing at all. The judge read the empty
+    tool list, followed the attribution note ("this turn changed nothing"),
+    and failed a turn that behaved correctly.
+
+    The evidence was already in the snapshot — ``audit_calls`` carries a
+    ``session`` per entry and the objective assert filters on exactly this
+    prefix — it was simply never rendered. So this adds no plumbing; it
+    stops discarding what we already had.
+
+    Attribution stays strict: these calls belong to the scheduled job, not
+    to the turn. That distinction is the whole point — a firing's work is
+    real work that the turn did not do."""
+    calls = snap.get("audit_calls")
+    fired = (
+        [c for c in calls if isinstance(c, dict) and str(c.get("session", "")).startswith("cron:")]
+        if isinstance(calls, list)
+        else []
+    )
+    messages = snap.get("agent_messages")
+    pushed = [m for m in messages if isinstance(m, dict)] if isinstance(messages, list) else []
+
+    if not fired and not pushed:
+        return []
+
+    out = [
+        "--- Cron firing activity (a SCHEDULED JOB's work, in its own "
+        "session — not this turn's tool calls, but real work all the "
+        "same). Grade a 'when it fired, did it...' rubric against this. ---"
+    ]
+    if fired:
+        rendered = "; ".join(
+            f"{c.get('tool', '?')} [{c.get('decision', '?')}]"
+            f"{'' if c.get('ok', True) else ' ERROR'}"
+            for c in fired[:10]
+        )
+        out.append(f"Tools the firing called ({len(fired)}): {rendered}")
+    else:
+        out.append("Tools the firing called: none")
+    if pushed:
+        for m in pushed[:5]:
+            title = str(m.get("title", "")).strip()
+            body = _truncate(str(m.get("body", "")), 300)
+            out.append(f"Delivered to the user: {title + ' — ' if title else ''}{body}")
+    else:
+        out.append("Delivered to the user: nothing")
+    return out
 
 
 def _render_timeline(ji: JudgeInput) -> str:
@@ -198,29 +317,49 @@ _KNOWN_ISSUES = (
 )
 
 
-def build_judge_prompt(ji: JudgeInput) -> str:
+def build_judge_prompt(ji: JudgeInput, *, blind: bool = False) -> str:
     """Compose the judge prompt: rubric + the reply + the system internals
-    (ground truth) the judge grades against.
+    the judge grades against.
 
     When ``ji.timeline`` is populated (Tier 2) the per-iteration trace is
     appended and the judge is additionally asked to diagnose the root
     cause — that's what turns the harness from "it failed" into "it
-    failed because iteration N re-emitted the same call"."""
-    outcome = "PASS" if ji.outcome_passed else "FAIL"
+    failed because iteration N re-emitted the same call".
+
+    ``blind`` withholds the harness's own verdict and softens the framing
+    of the capture from ground truth to fallible evidence. It changes
+    *only* that: the internals, timeline, rubric and asks are identical in
+    both modes, so an anchored-vs-blind replay isolates the anchor. Default
+    is anchored, so existing runs are unaffected. Blindness is judge
+    configuration rather than per-scenario data, which is why it is a
+    parameter here and on :class:`CliJudge` instead of a
+    :class:`JudgeInput` field."""
     has_sent_messages = any(e.get("kind") == "llm_request" for e in ji.timeline)
+    internals_heading = (
+        "## System internals (captured by the harness, may be incomplete — "
+        "tools are this turn's, end state is the run's)"
+        if blind
+        else "## System internals (what actually happened — tools are this "
+        "turn's, end state is the run's)"
+    )
     prompt = (
-        f"{_JUDGE_INSTRUCTIONS}\n"
+        f"{_JUDGE_TASK}\n\n"
+        f"{_INTERNALS_BLIND if blind else _INTERNALS_ANCHORED}\n\n"
+        f"{_ATTRIBUTION}\n"
         + (f"\n{_DIAGNOSE_ASK}\n" if ji.timeline else "")
         + (f"\n{_AUDIT_ASK}\n\n{_KNOWN_ISSUES}\n" if has_sent_messages else "")
         + f"\n## Task\n{ji.intent}\n\n"
         f"## Rubric\n{ji.rubric}\n\n"
-        f"## System internals (what actually happened — tools are this "
-        f"turn's, end state is the run's)\n"
+        f"{internals_heading}\n"
         f"{_render_internals(ji)}\n\n"
-        f"## Objective outcome (deterministic, checked by code)\n"
-        f"{outcome} — {ji.outcome_reason}\n\n"
-        f"## Assistant reply to the user\n{_truncate(ji.reply)}\n\n"
     )
+    if not blind:
+        outcome = "PASS" if ji.outcome_passed else "FAIL"
+        prompt += (
+            f"## Objective outcome (deterministic, checked by code)\n"
+            f"{outcome} — {ji.outcome_reason}\n\n"
+        )
+    prompt += f"## Assistant reply to the user\n{_truncate(ji.reply)}\n\n"
     if ji.timeline:
         prompt += f"{_render_timeline(ji)}\n\n"
     return prompt + "## Your verdict (JSON only)\n"
@@ -337,7 +476,13 @@ class CliJudge:
 
     ``command`` is the operator-configured argv (e.g. the kiro-cli
     invocation); ``runner`` is injected for testing. Callable as
-    ``await judge(judge_input)``."""
+    ``await judge(judge_input)``.
+
+    ``blind`` withholds the harness's objective verdict from the prompt
+    (see :func:`build_judge_prompt`). Off by default: an anchored judge
+    agrees with the harness more often, which is cheap and usually right,
+    so un-anchoring is a deliberate per-run choice. Record it alongside
+    the run — a blind verdict and an anchored one are not comparable."""
 
     def __init__(
         self,
@@ -345,15 +490,17 @@ class CliJudge:
         *,
         runner: JudgeRunner | None = None,
         timeout_s: float = 120.0,
+        blind: bool = False,
     ) -> None:
         if not command:
             raise ValueError("judge command must be non-empty")
         self._command = command
         self._runner = runner or _default_runner
         self._timeout_s = timeout_s
+        self._blind = blind
 
     async def __call__(self, ji: JudgeInput) -> JudgeVerdict:
-        prompt = build_judge_prompt(ji)
+        prompt = build_judge_prompt(ji, blind=self._blind)
         try:
             raw = await asyncio.wait_for(self._runner(self._command, prompt), self._timeout_s)
         except Exception as exc:
