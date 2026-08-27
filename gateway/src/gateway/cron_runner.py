@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING, Any
 
 from .agent_loop import run_agent_loop
 from .capabilities import build_capability_block
-from .cron import CronJob
+from .cron import CronJob, should_notify_failure
 from .events import EventLog
 from .events import new_entry as new_event
 from .orchestrator import run_orchestrated_turn
@@ -204,18 +204,23 @@ class CronRunner:
                 iterations=0,
                 final_reply_len=0,
             )
+            body, streak_meta = self._note_failure(job, f"{type(exc).__name__}: {exc}")
             self._emit(
                 kind="cron_failed",
                 session_key=session_key,
                 title=f"cron {job.name!r} failed",
-                body=f"{type(exc).__name__}: {exc}",
-                meta={"cron_id": job.id, "alias": alias},
+                body=body,
+                meta={"cron_id": job.id, "alias": alias, **streak_meta},
             )
             # Re-raise so the scheduler marks last_status=error.
             raise
 
         # Map agent-loop status to an event kind.
         if result.status == "ok":
+            # A success ends any suppression, so the next failure is
+            # reported immediately rather than inheriting a streak that
+            # has since been fixed.
+            self._clear_failure_streak(job)
             record_turn_finished(
                 self._turns,
                 turn_id,
@@ -267,16 +272,18 @@ class CronRunner:
                 iterations=result.iterations,
                 final_reply_len=0,
             )
+            body, streak_meta = self._note_failure(job, "tool-call loop did not terminate")
             self._emit(
                 kind="cron_failed",
                 session_key=session_key,
                 title=f"cron {job.name!r} failed",
-                body="tool-call loop did not terminate",
+                body=body,
                 meta={
                     "cron_id": job.id,
                     "alias": alias,
                     "iterations": result.iterations,
                     "reason": "tool_loop_exhausted",
+                    **streak_meta,
                 },
             )
             raise RuntimeError("tool_loop_exhausted")
@@ -295,19 +302,97 @@ class CronRunner:
             if result.error is not None
             else "unknown upstream error"
         )
+        body, streak_meta = self._note_failure(job, err_detail)
         self._emit(
             kind="cron_failed",
             session_key=session_key,
             title=f"cron {job.name!r} failed",
-            body=err_detail,
+            body=body,
             meta={
                 "cron_id": job.id,
                 "alias": alias,
                 "reason": "upstream_error",
                 "traceback": _tb_tail(result.error),
+                **streak_meta,
             },
         )
         raise RuntimeError(err_detail)
+
+    # -------------------------------------------------- failure streaks
+
+    def _note_failure(self, job: CronJob, detail: str) -> tuple[str, dict[str, Any]]:
+        """Record this failure and return ``(body, extra_meta)``.
+
+        The streak is entirely runner-owned — count, start timestamp and
+        the error text it is counting (``last_failure_detail``). It
+        deliberately does *not* compare against ``last_error``, which the
+        scheduler writes in its own format after this returns: borrowing
+        that field would make suppression depend on another component's
+        write ordering, and since ``_mark_run`` is best-effort a failed
+        bookkeeping write would silently reset the streak and re-notify.
+
+        Always returns a body: the event is emitted either way, since the
+        event log is the audit trail ``fitt inbox`` reads. Suppression is a
+        delivery decision, signalled to the Telegram pusher via
+        ``suppressed`` in the meta, not a decision to forget the failure.
+        """
+        now = time.time()
+        streak = job.consecutive_failures if _same_failure(detail, job.last_failure_detail) else 0
+        failure_number = streak + 1
+        first_ts = job.first_failure_ts if streak and job.first_failure_ts else now
+        notify = should_notify_failure(failure_number)
+
+        if self._cron_service is not None:
+            try:
+                self._cron_service.update(
+                    job.id,
+                    consecutive_failures=failure_number,
+                    first_failure_ts=first_ts,
+                    last_failure_detail=detail,
+                )
+            except Exception as exc:  # pragma: no cover - defensive
+                # A bookkeeping write must not turn one failure into two.
+                # Losing the count only costs an extra notification.
+                _log.warning(
+                    "cron.failure_streak_write_failed",
+                    extra={"cron_id": job.id, "error": str(exc)},
+                )
+
+        body = _format_failure_body(
+            detail,
+            failure_number=failure_number,
+            first_failure_ts=first_ts,
+            cron_id=job.id,
+            now=now,
+        )
+        meta: dict[str, Any] = {
+            "consecutive_failures": failure_number,
+            "suppressed": not notify,
+        }
+        if not notify:
+            _log.info(
+                "cron.failure_notification_suppressed",
+                extra={"cron_id": job.id, "consecutive_failures": failure_number},
+            )
+        return body, meta
+
+    def _clear_failure_streak(self, job: CronJob) -> None:
+        """Reset after a success, so the next failure notifies immediately."""
+        if (
+            job.consecutive_failures == 0
+            and job.first_failure_ts is None
+            and not job.last_failure_detail
+        ):
+            return
+        if self._cron_service is None:
+            return
+        try:
+            self._cron_service.update(job.id, clear_failure_streak=True)
+        except Exception as exc:  # pragma: no cover - defensive
+            _log.warning(
+                "cron.failure_streak_clear_failed",
+                extra={"cron_id": job.id, "error": str(exc)},
+            )
 
     # -------------------------------------------------- internals
 
@@ -620,6 +705,62 @@ class _AutoApproveWrapper:
     # handler's HTTP-facing approval endpoints.
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
+
+
+def _same_failure(new_error: str, previous_error: str) -> bool:
+    """Whether two failure texts are the same recurring problem.
+
+    Compared after trimming because the interesting cases — an expired
+    credential, an unreachable host — reproduce their message verbatim.
+    A *changed* error means something new happened and deserves its own
+    notification, so it restarts the streak rather than inheriting a
+    suppression earned by a different fault."""
+    return bool(previous_error) and new_error.strip() == previous_error.strip()
+
+
+def _format_failure_body(
+    detail: str,
+    *,
+    failure_number: int,
+    first_failure_ts: float | None,
+    cron_id: str,
+    now: float,
+) -> str:
+    """The user-facing failure text.
+
+    A repeat carries what the first one couldn't: how many times and for
+    how long, which is what distinguishes "a blip" from "systematically
+    broken since lunch". It also names the cron id and the phrasing that
+    stops it — ``cron_pause`` is already an auto-bucket tool, so the id is
+    the only thing the user was missing. Worth stating explicitly because
+    a model was observed inventing an affordance here ("type cancel
+    <id>"), which does not exist."""
+    lines = [detail]
+    if failure_number > 1:
+        span = ""
+        if first_failure_ts is not None and now > first_failure_ts:
+            span = f" over {_humanise_duration(now - first_failure_ts)}"
+        lines.append(f"Failed {failure_number} times in a row{span} with the same error.")
+    lines.append(f"To stop it: reply “pause cron {cron_id}”. (id: {cron_id})")
+    return "\n".join(lines)
+
+
+def _humanise_duration(seconds: float) -> str:
+    """``90`` -> ``"1m"``, ``5400`` -> ``"1h30m"``, ``200000`` -> ``"2d7h"``.
+
+    Coarse on purpose: the reader wants "has this been broken for minutes
+    or for days", not a precise interval."""
+    total = int(seconds)
+    if total < 60:
+        return f"{total}s"
+    minutes = total // 60
+    if minutes < 60:
+        return f"{minutes}m"
+    hours, minutes = divmod(minutes, 60)
+    if hours < 24:
+        return f"{hours}h{minutes}m" if minutes else f"{hours}h"
+    days, hours = divmod(hours, 24)
+    return f"{days}d{hours}h" if hours else f"{days}d"
 
 
 def _tb_tail(exc: BaseException | None, limit: int = 800) -> str:

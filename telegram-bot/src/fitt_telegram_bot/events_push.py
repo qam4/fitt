@@ -124,6 +124,26 @@ def _format_cron_completed(entry: dict[str, Any], body: str) -> str:
 
 
 def _format_cron_failed(entry: dict[str, Any], body: str) -> str:
+    """A cron firing failed.
+
+    Returns "" when the gateway marked the failure ``suppressed`` — a
+    repeat of an error already reported. Same contract as a silent
+    ``cron_completed``: empty formatted output means skip delivery, and
+    the pusher still advances its cursor.
+
+    The suppression decision belongs to the gateway (it owns the streak
+    count), not here; this only honours it. The *event* is always written,
+    so ``fitt inbox`` and the dashboard still show every failure — only
+    the Telegram push is thinned.
+
+    Why this exists: a per-minute cron whose credentials expired pushed a
+    failure message every minute, indefinitely. ``silent: true`` doesn't
+    help because it gates only ``cron_completed``, and the agent can't
+    exercise judgement about a firing that never produced a reply. See
+    ``cron.should_notify_failure`` for the escalation schedule — it thins
+    out but never stops, so a broken cron can't hide either."""
+    if entry.get("meta", {}).get("suppressed"):
+        return ""
     name = entry.get("meta", {}).get("cron_name") or entry.get("title", "cron")
     header = f"❌ {name} failed"
     return _join_non_empty(header, body)

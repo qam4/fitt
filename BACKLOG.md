@@ -61,15 +61,110 @@ The curated ordering - the judgment call a tool can't make for you.
   neighbouring `reminder` scenario already asserts a time window, so borrow
   it.
   _(detail: [observed-issues 2026-08-26](docs/observed-issues.md))_
-- **Nothing stops a model creating an `every 1m` recurring cron (same
-  run).** hermes3 mis-routed an untimed request to `cron_add` with
-  `schedule_spec: "every 1m"` — a job firing every minute forever — and the
-  reply confirmed it warmly. `routing_untimed` catches it as a *routing*
-  failure, which is the footnote; on a live system it's a notification flood
-  from one mis-parsed sentence. Wants a floor on recurrence frequency, or an
-  approval prompt for sub-hourly recurring jobs. A weak model reaching for
-  `every 1m` is not an exotic case, and this is the kind of thing that is
-  only cheap to fix before it happens to you.
+- **The cron spec's anti-spam mitigation doesn't cover the failure path
+  (operator's meshclaw experience, checked against the spec 2026-08-26).**
+  Read the spec before touching this: notification dedup / rate-limiting is
+  a deliberate **non-goal** in
+  [`phase4.5-cron-events/requirements.md`](.kiro/specs/phase4.5-cron-events/requirements.md),
+  and R2 already anticipated polling spam. The stated mitigation is *"rely on
+  cron `silent: true` + agent judgement"*, with the agent proposing
+  `silent: true` for intervals under ~10 minutes. That is a settled
+  decision, not an oversight — don't re-derive it as a missing feature (I
+  did; this entry is the correction).
+
+  What the risk analysis never covered is a firing that **fails**. R2 asks
+  "what if the user forgets `silent`?"; nobody asked "what if the job fails
+  every time?" Both halves of the named mitigation are inapplicable there:
+
+  - `job.silent` gates only `cron_completed`. `cron_failed` is emitted on all
+    three failure paths with the error as its body, is **not** in the
+    pusher's `_SKIP_KINDS`, and `_format_cron_failed` always returns
+    non-empty — so it always delivers, `silent` or not.
+  - "Agent judgement" cannot apply, because a firing that fails produces no
+    agent reply to exercise judgement in.
+
+  Lived cost: a per-minute monitor whose AWS auth expired (mwinit) pushed a
+  failure notification every minute, indefinitely. FITT reproduces it. The
+  user can't prompt their way out either — no job text fixes an expired
+  credential. Note the irony that a *silent monitor* is the job most likely
+  to poll per-minute, and so the most exposed.
+
+  **DONE 2026-08-26**, as a narrow spec amendment rather than a reversal:
+  the non-goal now carves out *identical consecutive failures* only, and
+  success-path dedup is still out of scope. Added R2b to the risk register
+  spelling out why R2's analysis didn't reach the failure path.
+
+  Consecutive failures with the same error notify on the 1st, 5th, 25th,
+  100th, then periodically (`cron.should_notify_failure`), resetting on any
+  success or a changed error. It **decays but never stops** — the operator's
+  objection to plain dedup was that silence-after-one hides a dead cron, and
+  that objection is right. Notifications past the first carry the count and
+  duration; every one names the cron id and `"pause cron <id>"`, which works
+  today because `cron_pause` is already auto-bucket and the id was the only
+  missing piece (it also replaces an affordance a model was seen inventing,
+  "type cancel <id>"). Every failure is still written to the event log —
+  suppression is a delivery decision, and `fitt inbox` / the dashboard still
+  show all of them.
+
+  Two things worth keeping from the build: the streak lives in
+  `last_failure_detail` rather than reusing `last_error`, because
+  `last_error` is written by the *scheduler* after the runner emits, so
+  borrowing it made suppression depend on another component's write ordering
+  — and `_mark_run` is best-effort, so a failed write would silently reset
+  the streak. And the e2e test asserts through `/v1/events`, since the
+  `suppressed` flag has to survive the serialisation the Telegram pusher
+  reads.
+
+  **Still deferred:** the inline "Pause / Delete" button on the failure
+  push, which needs `/v1/cron/<id>` — `status_endpoint` calls it "when it
+  exists". Phase-sized, not part of this fix.
+- **A recurring cron has no way to stay quiet, and no way to stop (same
+  run; direction corrected by the OpenClaw/Hermes audit).** hermes3
+  mis-routed an untimed request to `cron_add` with
+  `schedule_spec: "every 1m"` — firing every minute forever — and the reply
+  confirmed it warmly.
+
+  **Three things I first assumed were the bug are already handled**, so
+  don't re-derive them: the scheduler skips overlapping firings
+  (`cron.scheduler.skip_overlap`, written for exactly this); `cron_add` is
+  already `ApprovalBucket.ASK`; and `_summarise_args` renders
+  `schedule_spec='every 1m'` verbatim, so an operator sees it and would
+  reject. It only landed unattended because the eval harness auto-approves.
+
+  **And it is not a frequency problem** — a 1-minute poll is the flagship
+  cron use case ("monitor X, ping me when Y"), so a floor would break the
+  feature. My first proposal here (a `max_runs`/`until_ts` budget) is *not*
+  what mature systems do; the audit in `.scratch/openclaw` and
+  `.scratch/hermes-agent` shows both converged on two other mechanisms:
+
+  1. **A silent-reply sentinel, decided per firing.** OpenClaw: a run
+     returning only `NO_REPLY`/`no_reply` suppresses outbound delivery *and*
+     the fallback queued summary. Hermes: the same via `[SILENT]` — "you
+     only get notified when something actually happens. No spam."
+
+     FITT's `job.silent` is **not** this. It is an operator-set,
+     always-quiet per-*job* flag, so the useful middle case is
+     unexpressible: the operator's meshclaw monitor ("check every minute,
+     tell me at each 25% of progress") can't use `silent=True` (never
+     speaks) or `silent=False` (speaks every minute). What's missing is a
+     per-*firing* "nothing to report" path. **This also closes U2 below**
+     ("ping me only when the state changes"), which BACKLOG currently calls
+     unsatisfiable — it isn't, it just needs this plus (2).
+  1b. **A scratch value per job**, so a firing can compare against what it
+     last reported. The 25%-milestone behaviour is impossible without it:
+     each firing is a fresh session, so "has this changed since I last
+     spoke?" has nowhere to read from. Already proposed in U2; the milestone
+     case is the second caller for it.
+  2. **Failure backoff and auto-disable.** OpenClaw retries transient
+     errors with exponential backoff (30s->60m, reset after a success) and
+     **disables immediately on a permanent error**. FITT writes
+     `last_status="error"` every minute and nothing ever reads it.
+
+  Also worth borrowing eventually: Hermes lets a cron run a script *before*
+  the agent, whose stdout becomes context — mechanical work stays
+  deterministic, the model only reasons. Note it does **not** avoid the LLM
+  call; neither system does. A full agent turn per firing is inherent to all
+  three designs, so that cost is not a FITT defect.
   _(detail: [observed-issues 2026-08-26](docs/observed-issues.md))_
 - **The loop brake missed a nine-repeat spiral (same run).**
   `loop_brake_enabled` should suppress a repeated `(name, args)` and stop

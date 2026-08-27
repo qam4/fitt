@@ -175,3 +175,82 @@ async def test_second_fire_produces_second_pair(
     assert len(completed) == 2
     bodies = [e["body"] for e in completed]
     assert bodies == ["pong 1", "pong 2"]
+
+
+async def test_a_repeatedly_failing_cron_is_logged_every_time_but_pushed_rarely(
+    e2e_app: Any,
+    e2e_client: httpx.AsyncClient,
+    e2e_clock: E2EClock,
+    stubbed_llm: StubbedLLM,
+) -> None:
+    """The operator's meshclaw experience, pinned end to end.
+
+    A per-minute monitor whose credentials expired pushed a Telegram
+    failure message every minute, indefinitely. `silent: true` doesn't help
+    (it gates only ``cron_completed``) and neither does agent judgement (a
+    firing that fails produces no reply to judge). The cron spec lists
+    notification dedup as a non-goal with exactly those two mitigations, so
+    the failure path was never covered by either.
+
+    Asserts through ``/v1/events`` rather than the in-process log on
+    purpose: the ``suppressed`` flag has to survive the HTTP serialisation
+    the Telegram pusher actually reads, which is where the delivery
+    decision is honoured.
+
+    Also pins the half that matters most: every failure is still *recorded*.
+    Suppression is a delivery decision, never a decision to forget — `fitt
+    inbox` and the dashboard must still show all four.
+    """
+    from gateway.cron import CronJob, CronSchedule
+
+    # Planted rather than requested: a failing job needs no model to
+    # author it, and going through chat would spend stub responses on
+    # setup instead of on the thing under test.
+    job = e2e_app.state.cron.add(
+        CronJob(
+            id="",
+            name="status watch",
+            message="check the training run",
+            schedule=CronSchedule(kind="every", every_secs=60),
+        )
+    )
+
+    # Every dispatch raises the *same* error, which is what a stuck
+    # credential looks like.
+    async def always_403(**kwargs: Any) -> Any:
+        raise RuntimeError("403 Forbidden")
+
+    monkeypatch_target = "gateway.router.litellm.acompletion"
+    import pytest as _pytest
+
+    mp = _pytest.MonkeyPatch()
+    mp.setattr(monkeypatch_target, always_403)
+    try:
+        for _ in range(4):
+            e2e_clock.advance(120.0)
+            await e2e_clock.run_due(e2e_app.state.cron_scheduler)
+    finally:
+        mp.undo()
+
+    events = await fetch_events(e2e_client, limit=1000)
+    failures = [
+        e for e in events if e["kind"] == "cron_failed" and e["meta"].get("cron_id") == job.id
+    ]
+
+    assert len(failures) == 4, "every failure must be recorded, suppressed or not"
+
+    # First one speaks, the rest stay quiet (thresholds are 1, 5, 25, ...).
+    suppressed = [bool(e["meta"].get("suppressed")) for e in failures]
+    assert suppressed == [False, True, True, True], suppressed
+
+    # The streak survives across firings — each firing is a fresh session,
+    # so this only works because the count is persisted on the job record.
+    assert [e["meta"].get("consecutive_failures") for e in failures] == [1, 2, 3, 4]
+
+    # The one delivered message tells the user how to stop it. `cron_pause`
+    # is already an auto-bucket tool; the id was the only missing piece.
+    assert f"pause cron {job.id}" in failures[0]["body"]
+
+    stored = e2e_app.state.cron.get(job.id)
+    assert stored is not None
+    assert stored.consecutive_failures == 4

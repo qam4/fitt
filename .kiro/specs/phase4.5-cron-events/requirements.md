@@ -72,6 +72,22 @@ gap. Phase 4.5 is the necessary plumbing.
 - **Cross-device notification sync.** Telegram-only delivery.
 - **Notification deduplication / rate-limiting.** Rely on cron
   `silent: true` + agent judgement for polling-style crons.
+  **Amended 2026-08-26 — one narrow exception: repeated identical
+  *failures*.** The mitigation above was analysed for the success
+  path only, and neither half of it reaches a firing that fails:
+  `silent` gates `cron_completed` and never `cron_failed`, and a
+  firing that fails produces no agent reply in which to exercise
+  judgement. Observed cost: a per-minute monitor whose credentials
+  expired pushed a Telegram message every minute, indefinitely,
+  with no way for the user to prompt their way out of it. So
+  consecutive failures carrying the *same* error now notify on an
+  escalating schedule (1st, 5th, 25th, 100th, then periodically —
+  `cron.should_notify_failure`) rather than on every firing. It
+  decays but never stops: silence-after-one would trade a flood for
+  a worse failure, where one missed message leaves a dead cron
+  looking healthy. Every failure is still written to the event log;
+  only delivery is thinned. Dedup for *successful* firings remains
+  a non-goal, unchanged.
 
 ## User stories
 
@@ -237,6 +253,34 @@ produces 60 Telegram messages per hour.
 default for interval crons below a threshold (say, 10 minutes).
 The user sees the proposal in the approval message and can
 override.
+
+### R2b — Spam when a polling cron *fails* (added 2026-08-26)
+
+**Risk:** R2 covered "the user forgot `silent`". It did not cover a
+cron that fails on every firing. `silent` gates only
+`cron_completed`, and the "agent judgement" half of the mitigation
+cannot apply because a failed firing produces no reply. A
+per-minute job whose credentials expired therefore pushed a
+failure notification every minute, indefinitely — observed in live
+use on a sibling system and reproduced in FITT.
+
+**Decision:** rate-limit *identical consecutive* failures rather
+than dedup generally (see the amended non-goal above). Notify on
+the 1st, 5th, 25th, 100th, then periodically; reset on any success
+or a changed error. Never stop entirely — a cron that has gone
+quiet must not be indistinguishable from one that is working.
+Notifications past the first carry the failure count and duration,
+plus the cron id and the phrasing that pauses it, since
+`cron_pause` is already available to the agent and only the id was
+missing.
+
+**Deferred:** an inline "Pause / Delete" button on the failure
+push. It needs a cron HTTP surface (`/v1/cron/<id>`) that doesn't
+exist yet — `status_endpoint` refers to it as "when it exists" —
+so it is a phase-sized slice rather than part of this fix. Naming
+the id and the phrasing gets the same outcome through normal chat
+in the meantime, and replaces an affordance a model was observed
+inventing ("type cancel <id>").
 
 ### R3 — Timer drift
 

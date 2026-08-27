@@ -378,6 +378,34 @@ class CronJob:
     """One-shot ``at`` schedules set this so the service drops
     the record after firing once."""
 
+    consecutive_failures: int = 0
+    """How many times in a row this job has failed with the *same*
+    error, including the current one. 0 after any success.
+
+    Drives failure-notification rate limiting
+    (:func:`should_notify_failure`). A per-minute job whose credentials
+    expired used to push a Telegram message every minute forever — the
+    operator lived through exactly that — because ``silent`` gates only
+    ``cron_completed`` and a failed firing has no agent reply to exercise
+    judgement in. Counting lets us notify on an escalating schedule
+    instead of on every firing."""
+
+    first_failure_ts: float | None = None
+    """When the current failure streak started, so a notification can say
+    *how long* it has been broken. Cleared alongside the counter."""
+
+    last_failure_detail: str = ""
+    """The error text the current streak is counting, owned by
+    :class:`gateway.cron_runner.CronRunner`.
+
+    Deliberately separate from ``last_error``, which the *scheduler*
+    writes in its own format after the runner has already emitted the
+    event. Borrowing that field made the streak depend on another
+    component's write ordering — and since ``_mark_run`` is best-effort, a
+    failed bookkeeping write would silently reset the streak and
+    re-notify. Keeping identity, count and start timestamp under one
+    owner removes that coupling."""
+
 
 # --------------------------------------------------------------- service
 
@@ -452,12 +480,21 @@ class CronService:
         last_run_ts: float | None = None,
         last_status: LastStatus | None = None,
         last_error: str | None = None,
+        consecutive_failures: int | None = None,
+        first_failure_ts: float | None = None,
+        last_failure_detail: str | None = None,
+        clear_failure_streak: bool = False,
     ) -> CronJob:
         """Partial update. Returns the post-update record.
 
         Only the fields callers typically care about are exposed;
         fields like ``created_ts`` / ``created_by_client`` are
         immutable by design (audit trail).
+
+        ``clear_failure_streak`` exists because ``None`` already means
+        "leave alone" for the two streak fields, so there'd otherwise be
+        no way to reset ``first_failure_ts`` back to ``None`` on a
+        success. An explicit flag beats a sentinel value.
         """
         with self._lock:
             job = self._state.jobs.get(id)
@@ -488,6 +525,17 @@ class CronService:
                 job.last_status = last_status
             if last_error is not None:
                 job.last_error = last_error
+            if clear_failure_streak:
+                job.consecutive_failures = 0
+                job.first_failure_ts = None
+                job.last_failure_detail = ""
+            else:
+                if consecutive_failures is not None:
+                    job.consecutive_failures = consecutive_failures
+                if first_failure_ts is not None:
+                    job.first_failure_ts = first_failure_ts
+                if last_failure_detail is not None:
+                    job.last_failure_detail = last_failure_detail
             self._write_locked()
             return job
 
@@ -622,6 +670,13 @@ def _deserialise(data: dict[str, object]) -> CronJob:
         last_status=_as_last_status(data.get("last_status", "")),
         last_error=_as_str(data.get("last_error", "")),
         delete_after_run=bool(data.get("delete_after_run", False)),
+        # Absent on every cron written before 2026-08-26. Zero is the
+        # right reading: a job with no recorded streak gets a fresh
+        # notification on its next failure, which is the safe direction
+        # (notify, don't silently swallow).
+        consecutive_failures=_as_optional_int(data.get("consecutive_failures")) or 0,
+        first_failure_ts=_as_optional_float(data.get("first_failure_ts")),
+        last_failure_detail=_as_str(data.get("last_failure_detail", "")),
     )
 
 
@@ -723,6 +778,40 @@ def _materialise(job: CronJob) -> CronJob:
 
 
 # --------------------------------------------------------------- paths
+
+
+FAILURE_NOTIFY_THRESHOLDS: tuple[int, ...] = (1, 5, 25, 100)
+"""Which consecutive identical failures get pushed to the user."""
+
+FAILURE_NOTIFY_PERIOD = 500
+"""Past the last threshold, notify once every this many failures.
+
+Deliberately not "never again". Silence-after-one trades a flood for the
+worse failure: miss the single message and a dead cron looks like a
+working one indefinitely. A decaying-but-never-zero cadence means a
+broken job cannot hide, while a per-minute job settles to a handful of
+messages a day rather than 1440."""
+
+
+def should_notify_failure(failure_number: int) -> bool:
+    """Whether the ``failure_number``-th consecutive identical failure
+    should reach the user.
+
+    Pure and derivable from the count alone, which is why no
+    "last notified at" field is needed — the same count always yields the
+    same answer, so the decision can't drift from the record.
+
+    First failure always notifies. Then it thins out: 5th, 25th, 100th,
+    and every :data:`FAILURE_NOTIFY_PERIOD` after that. For a job firing
+    every minute that's messages at 0m, 5m, 25m, 100m, then roughly every
+    8 hours."""
+    if failure_number < 1:
+        return False
+    if failure_number in FAILURE_NOTIFY_THRESHOLDS:
+        return True
+    return failure_number > max(FAILURE_NOTIFY_THRESHOLDS) and (
+        failure_number % FAILURE_NOTIFY_PERIOD == 0
+    )
 
 
 def default_cron_path(fitt_home: Path) -> Path:

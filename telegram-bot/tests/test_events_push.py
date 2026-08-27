@@ -267,3 +267,77 @@ def test_tool_executed_no_title_still_renders_something() -> None:
     )
     assert out.startswith("▶ tool_executed")
     assert "some output" in out
+
+
+# --------------------------------------------------------------- cron_failed
+
+
+def test_cron_failed_is_delivered_by_default() -> None:
+    """A failure the gateway hasn't marked suppressed is real news."""
+    out = format_event(
+        _evt(
+            "cron_failed",
+            title="cron 'status watch' failed",
+            body="403 Forbidden",
+            meta={"cron_name": "status watch", "suppressed": False},
+        )
+    )
+
+    assert "status watch" in out
+    assert "403 Forbidden" in out
+    assert out.startswith("❌")
+
+
+def test_a_suppressed_cron_failure_is_not_pushed() -> None:
+    """The lived defect: a per-minute cron whose credentials expired pushed
+    a failure message every minute, indefinitely. ``silent: true`` doesn't
+    help — it gates only ``cron_completed`` — and a firing that fails has no
+    agent reply to exercise judgement in.
+
+    Empty output is the pusher's skip contract (same as a silent
+    ``cron_completed``): nothing is sent, and the cursor still advances. The
+    *event* is written regardless, so ``fitt inbox`` and the dashboard show
+    every failure; only the push is thinned."""
+    out = format_event(
+        _evt(
+            "cron_failed",
+            title="cron 'status watch' failed",
+            body="403 Forbidden\nFailed 7 times in a row over 7m with the same error.",
+            meta={"cron_name": "status watch", "suppressed": True, "consecutive_failures": 7},
+        )
+    )
+
+    assert out == ""
+
+
+def test_the_suppression_decision_is_not_made_here() -> None:
+    """The gateway owns the streak count, so the bot only honours the flag.
+    A missing flag must deliver — failing open on notification is the safe
+    direction, since the alternative is silently swallowing a failure."""
+    out = format_event(
+        _evt("cron_failed", title="cron 'x' failed", body="boom", meta={"cron_name": "x"})
+    )
+
+    assert out != ""
+    assert "boom" in out
+
+
+def test_a_repeat_notification_keeps_its_count_and_pause_hint() -> None:
+    """The escalating notifications carry what the first couldn't: how many
+    times, for how long, and how to stop it."""
+    body = (
+        "403 Forbidden\n"
+        "Failed 25 times in a row over 25m with the same error.\n"
+        "To stop it: reply “pause cron abc123”. (id: abc123)"
+    )
+    out = format_event(
+        _evt(
+            "cron_failed",
+            title="cron 'status watch' failed",
+            body=body,
+            meta={"cron_name": "status watch", "suppressed": False, "consecutive_failures": 25},
+        )
+    )
+
+    assert "25 times in a row" in out
+    assert "pause cron abc123" in out
