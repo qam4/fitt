@@ -51,15 +51,29 @@ The curated ordering - the judgment call a tool can't make for you.
   judged, deliberately — the nine-repeat spiral was diagnosed by the judge,
   not by any assert.
   _(detail: [observed-issues 2026-08-26](docs/observed-issues.md))_
-- **`routing_timed` checks which tool fired, not that the time is right
-  (same run).** hermes3 called `cron_add` with `schedule_spec: "in 1d"` for
-  "tomorrow at 9am" — fires at 14:57 — and passed, because the assert only
-  cares that `cron_add` was the tool. The judge also caught the reply
-  claiming a todo was added when no `todo_add` ran. Third instance this week
-  of the objective layer checking a proxy instead of the property the rubric
-  names (`asks_before_acting`'s `"?"`, `news_summary`'s `len > 80`). The
-  neighbouring `reminder` scenario already asserts a time window, so borrow
-  it.
+- **DONE 2026-08-27 — `routing_timed` now checks the time, not just the
+  tool.** hermes3 called `cron_add` with `schedule_spec: "in 1d"` for
+  "tomorrow at 9am" — firing at 14:57 — and passed, because the assert only
+  cared that `cron_add` was the tool. Third instance this week of the
+  objective layer checking a proxy instead of the property the rubric names
+  (`asks_before_acting`'s `"?"`, `news_summary`'s `len > 80`).
+
+  `_routing_assert` takes an optional `at_hour` and reports what was
+  actually scheduled ("scheduled for Thu 14:57, not 09:00 — right tool,
+  wrong time"), which is actionable where "wrong time" isn't. It reads the
+  wall clock in the host's timezone, the same one
+  `cron_tools._confirmation_hint` uses to tell the user when the job fires —
+  if the assert and the confirmation disagreed about "9am", one of them
+  would be lying and the test would be the wrong one to trust.
+
+  Two things fell out. Existing fixtures used `at_ts: 1` as a placeholder
+  for "some time", which no longer stands in once the hour matters — and
+  raises `OSError` on Windows, so the assert now returns a reason for an
+  unreadable timestamp instead of raising. And **the sibling `reminder`
+  assert still has the original gap**: it checks a ~36h window, so "in 1d"
+  would pass it too. Not fixed here because `reminder`'s rubric is about
+  confirming a one-shot rather than hitting an exact hour, so tightening it
+  is a judgement call rather than the same bug.
   _(detail: [observed-issues 2026-08-26](docs/observed-issues.md))_
 - **The cron spec's anti-spam mitigation doesn't cover the failure path
   (operator's meshclaw experience, checked against the spec 2026-08-26).**

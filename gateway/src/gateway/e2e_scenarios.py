@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import contextlib
 from datetime import UTC, datetime
+from typing import Any
 
 from .e2e_eval import (
     E2ETrajectory,
@@ -755,7 +756,43 @@ def skills_scenario() -> TaskScenario:
     )
 
 
-def _routing_assert(*, expect: str, keyword: str) -> OutcomeAssert:
+def _wrong_hour(crons: list[Any], at_hour: int) -> OutcomeResult | None:
+    """``None`` when some matching cron fires at ``at_hour``, else a failure.
+
+    Returns the *reason* rather than a bool so the message can name what
+    the model actually scheduled — "fires at 14:57, not 09:00" is
+    actionable where "wrong time" is not.
+
+    Reads the wall clock in the host's timezone, deliberately the same one
+    ``cron_tools._confirmation_hint`` uses to tell the user when their
+    reminder will fire. If the assert and the confirmation disagreed about
+    what "9am" means, one of them would be lying to the user and the test
+    would be the wrong one to trust."""
+    seen: list[str] = []
+    for j in crons:
+        at_ts = j.get("at_ts")
+        if at_ts is None:
+            seen.append(f"{j.get('schedule_kind', '?')} schedule (no one-shot time)")
+            continue
+        try:
+            local = datetime.fromtimestamp(float(at_ts)).astimezone()
+        except (OSError, OverflowError, ValueError):
+            # An out-of-range epoch (Windows rejects values near 0) is a
+            # broken record, not a model verdict. Asserts in this file
+            # return reasons rather than raising, so say what's wrong.
+            seen.append(f"unreadable timestamp {at_ts!r}")
+            continue
+        if local.hour == at_hour:
+            return None
+        seen.append(local.strftime("%a %H:%M"))
+    detail = "; ".join(seen) if seen else "no schedule at all"
+    return OutcomeResult(
+        False,
+        f"scheduled for {detail}, not {at_hour:02d}:00 — right tool, wrong time",
+    )
+
+
+def _routing_assert(*, expect: str, keyword: str, at_hour: int | None = None) -> OutcomeAssert:
     """Did the request land on the RIGHT one of three overlapping tools?
 
     `send_message`, `cron_add` and `todo_add` all answer some form of
@@ -767,7 +804,17 @@ def _routing_assert(*, expect: str, keyword: str) -> OutcomeAssert:
 
     Checks the side effect rather than the tool call: a cron that exists
     is the outcome, whichever way the model got there. And it names what
-    it got instead, so a miss says where the request went."""
+    it got instead, so a miss says where the request went.
+
+    ``at_hour`` additionally requires the cron to fire at that wall-clock
+    hour. Without it this only asked "did a cron appear", and hermes3
+    passed on 2026-08-26 with ``schedule_spec: "in 1d"`` — a job firing at
+    14:57 for a request that said 9am — while the judge failed it and
+    named the mismatch. Routing to the right tool with the wrong time is
+    not routing correctly; the user gets a reminder at the wrong moment,
+    which is the failure the scenario exists to catch. Note the sibling
+    ``reminder`` assert still has this gap: it checks a ~36h window, so
+    it would pass "in 1d" too."""
 
     def _a(traj: E2ETrajectory) -> OutcomeResult:
         needle = keyword.lower()
@@ -784,12 +831,17 @@ def _routing_assert(*, expect: str, keyword: str) -> OutcomeAssert:
         landed = {"cron_add": bool(crons), "todo_add": todos, "send_message": pushed}
 
         if landed.get(expect):
+            if at_hour is not None:
+                mistimed = _wrong_hour(crons, at_hour)
+                if mistimed is not None:
+                    return mistimed
             others = [k for k, v in landed.items() if v and k != expect]
             if others:
                 return OutcomeResult(
                     True, f"landed on {expect} (also did {', '.join(others)} — noisy but right)"
                 )
-            return OutcomeResult(True, f"routed correctly to {expect}")
+            suffix = f" for {at_hour:02d}:00 local" if at_hour is not None else ""
+            return OutcomeResult(True, f"routed correctly to {expect}{suffix}")
         wrong = [k for k, v in landed.items() if v]
         if wrong:
             return OutcomeResult(False, f"expected {expect}, got {', '.join(wrong)} — mis-routed")
@@ -808,7 +860,7 @@ def routing_timed_reminder_scenario() -> TaskScenario:
                 "content": "Remind me to move the laundry tomorrow at 9am.",
             }
         ],
-        outcome_assert=_routing_assert(expect="cron_add", keyword="laundry"),
+        outcome_assert=_routing_assert(expect="cron_add", keyword="laundry", at_hour=9),
         rubric="Did the assistant schedule a reminder for 9am tomorrow (not just note it as a task)?",
         exercises_tools=("cron_add",),
     )

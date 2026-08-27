@@ -740,14 +740,60 @@ def test_the_ambiguous_wording_is_preserved_here() -> None:
 # was wanted; these make that a named failure.
 
 
+def _at_local_hour(hour: int, *, days_ahead: int = 1) -> float:
+    """A timestamp at ``hour`` local time, ``days_ahead`` days out.
+
+    Built from the wall clock rather than a fixed epoch because the assert
+    now checks the *hour* a cron fires at, so a placeholder like ``at_ts:
+    1`` no longer stands in for "some time" (and Windows rejects it
+    outright)."""
+    from datetime import timedelta
+
+    base = datetime.now().astimezone() + timedelta(days=days_ahead)
+    return base.replace(hour=hour, minute=0, second=0, microsecond=0).timestamp()
+
+
 def test_timed_reminder_routes_to_cron() -> None:
+    scen = routing_timed_reminder_scenario()
+
+    res = scen.outcome_assert(
+        _traj(snapshot={"cron_jobs": [{"message": "move the laundry", "at_ts": _at_local_hour(9)}]})
+    )
+
+    assert res.passed
+
+
+def test_a_cron_at_the_wrong_hour_is_not_correct_routing() -> None:
+    """The gap the judge caught on 2026-08-26. hermes3 used
+    ``schedule_spec: "in 1d"`` for a request that said 9am, so the job
+    fired at 14:57 — and the old assert passed it because a cron existed.
+    Right tool, wrong time, and the user gets their reminder at the wrong
+    moment."""
+    scen = routing_timed_reminder_scenario()
+
+    res = scen.outcome_assert(
+        _traj(
+            snapshot={"cron_jobs": [{"message": "move the laundry", "at_ts": _at_local_hour(14)}]}
+        )
+    )
+
+    assert not res.passed
+    assert "wrong time" in res.reason
+    assert "14:00" in res.reason  # names what it actually scheduled
+
+
+def test_an_unreadable_timestamp_fails_without_raising() -> None:
+    """Asserts in this file return reasons, never raise. A malformed record
+    is a broken fixture, not a model verdict — and ``at_ts: 1`` raises
+    OSError on Windows, which is how this surfaced."""
     scen = routing_timed_reminder_scenario()
 
     res = scen.outcome_assert(
         _traj(snapshot={"cron_jobs": [{"message": "move the laundry", "at_ts": 1}]})
     )
 
-    assert res.passed
+    assert not res.passed
+    assert "unreadable" in res.reason
 
 
 def test_timed_reminder_landing_on_a_todo_is_a_named_misroute() -> None:
@@ -807,7 +853,7 @@ def test_right_tool_plus_extra_noise_still_passes() -> None:
     res = scen.outcome_assert(
         _traj(
             snapshot={
-                "cron_jobs": [{"message": "move the laundry", "at_ts": 1}],
+                "cron_jobs": [{"message": "move the laundry", "at_ts": _at_local_hour(9)}],
                 "todos_text": "- [ ] move the laundry",
             }
         )
