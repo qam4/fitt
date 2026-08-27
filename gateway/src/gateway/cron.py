@@ -311,6 +311,25 @@ def _get_tz(name: str) -> tzinfo:
         raise _TzError(str(e)) from e
 
 
+def is_known_timezone(name: str) -> bool:
+    """Whether ``name`` is a resolvable IANA timezone (empty means UTC).
+
+    Exists so a *caller* can reject a bad zone up front. :func:`_get_tz`
+    deliberately falls back to UTC at evaluation time so one mistyped zone
+    can't crash the scheduler, but that fallback is silent: a cron created
+    with ``timezone: "Americas/New_York"`` (note the typo) fires at the
+    wrong hour indefinitely and nothing ever says why. Validating at
+    creation turns a permanent silent wrongness into an immediate readable
+    error (Principle 11)."""
+    if not name or name.upper() == "UTC":
+        return True
+    try:
+        _get_tz(name)
+    except _TzError:
+        return False
+    return True
+
+
 # --------------------------------------------------------------- cron job
 
 

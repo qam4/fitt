@@ -330,11 +330,32 @@ The curated ordering - the judgment call a tool can't make for you.
   the *model* set `extra_tools`, and gemma4 populated it within hours. Grants
   are now operator-only (`--grant-tool`), enforced in the handler because
   schemas are advertised and never validated.
-- **Audit the other tools for args protected only by their schema.** Fallout
-  from the above: FITT validates nothing against a tool's JSON schema, so any
-  argument carrying authority — a path root, a host allowlist, an approval
-  hint — is enforced only if the handler does it. `extra_tools` was the first
-  case where that mattered; a sweep would say whether it's the only one.
+- **DONE 2026-08-27 — swept the tools for args protected only by their
+  schema.** FITT validates nothing against a tool's JSON schema, so a
+  `"minimum": 1` or an enum is documentation, not a constraint; any argument
+  carrying authority is enforced only where its handler enforces it.
+
+  Result: **most were already enforced, two weren't.** Enforced —
+  `fileops` paths (`_safe_path` rejects `..` and out-of-root absolutes, plus
+  the FITT_HOME subdir allowlist), `http_get.url` (scheme + `deny_hosts`),
+  `project_shell.timeout_secs` (schema min/max re-checked in the handler
+  rather than trusted), both `project` args (resolved via the registry), and
+  `approval_mode` / `extra_tools` (enforced by omission — never read from
+  args). Gaps — `cron_add.agent_alias` and `cron_add.timezone`, both fixed,
+  in `cron_add` and `cron_update`.
+
+  The interesting part is that neither gap was a security hole; both were
+  **fail-late** bugs. An unknown alias was accepted at creation then failed
+  at *every firing* forever, and a mistyped zone silently fell back to UTC
+  (`_get_tz` swallows it so one bad zone can't crash the scheduler) so the
+  cron fired at the wrong hour indefinitely with nothing tying the symptom
+  to the argument. Both now fail at creation with a readable error naming
+  the valid values — Principle 11 rather than a permissions story. Validation
+  needed a `ToolContext.known_aliases` (plain strings, no import cycle), and
+  fails open on an empty list to match the other optional context fields.
+
+  The audit's per-tool findings are recorded at the top of
+  `tests/test_tools_cron_authority.py` so the sweep isn't re-run blind.
 - **`cron_add`'s schedule confirmation is advisory and gets ignored ~1 run in
   3.** The `_confirmation_hint` shipped 2026-08-19 puts the resolved local
   time in the tool result and asks the model to relay it. Judge caught a

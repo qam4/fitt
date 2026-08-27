@@ -31,6 +31,7 @@ from ..cron import (
     CronSchedule,
     DuplicateCron,
     UnknownCron,
+    is_known_timezone,
     parse_schedule_spec,
 )
 from ._types import ApprovalBucket, Tool, ToolContext, ToolResult
@@ -303,6 +304,29 @@ def _format_job(job: CronJob) -> str:
 # --------------------------------------------------------------- implementations
 
 
+def _reject_unknown_alias(alias: str, ctx: ToolContext) -> ToolResult | None:
+    """Reject an ``agent_alias`` this gateway doesn't have.
+
+    Nothing validates tool args against their JSON schema, so any argument
+    carrying authority is enforced only where its handler enforces it —
+    and this one wasn't. An unknown alias was accepted at creation and then
+    failed at *every firing*, forever, with the reason buried in a
+    dispatch error rather than reported to whoever created the cron.
+
+    Skipped when the context carries no alias list, which is the fail-open
+    convention for optional context fields (see
+    :attr:`ToolContext.known_aliases`)."""
+    if not alias or not ctx.known_aliases:
+        return None
+    if alias in ctx.known_aliases:
+        return None
+    return ToolResult.error(
+        f"unknown agent_alias {alias!r}. Configured aliases: "
+        f"{', '.join(sorted(ctx.known_aliases))}. Omit it to use the "
+        f"gateway's cron default."
+    )
+
+
 async def _tool_cron_add(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     svc = _get_cron_service(ctx)
     if svc is None:
@@ -328,6 +352,11 @@ async def _tool_cron_add(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         name = _derive_cron_name(text)
 
     tz = str(args.get("timezone") or "UTC")
+    if not is_known_timezone(tz):
+        return ToolResult.error(
+            f"unknown timezone {tz!r}. Use an IANA name like "
+            f"'America/New_York', or omit it for UTC."
+        )
     try:
         schedule = parse_schedule_spec(schedule_spec, tz=tz)
     except CronError as e:
@@ -335,6 +364,9 @@ async def _tool_cron_add(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
 
     silent = bool(args.get("silent", False))
     agent_alias = str(args.get("agent_alias") or "")
+    bad_alias = _reject_unknown_alias(agent_alias, ctx)
+    if bad_alias is not None:
+        return bad_alias
 
     job = CronJob(
         id="",
@@ -439,10 +471,21 @@ async def _tool_cron_update(args: dict[str, Any], ctx: ToolContext) -> ToolResul
     # model that could widen an existing cron's authority has the same hole
     # as one that could set it at creation.
     if "agent_alias" in args and args["agent_alias"] is not None:
-        kwargs["agent_alias"] = str(args["agent_alias"])
+        # Same validation as cron_add: an alias that can be *edited* onto a
+        # cron is as broken as one that can be set at creation.
+        new_alias = str(args["agent_alias"])
+        bad_alias = _reject_unknown_alias(new_alias, ctx)
+        if bad_alias is not None:
+            return bad_alias
+        kwargs["agent_alias"] = new_alias
     if "schedule_spec" in args and args["schedule_spec"] is not None:
         spec = str(args["schedule_spec"])
         tz = str(args.get("timezone") or "UTC")
+        if not is_known_timezone(tz):
+            return ToolResult.error(
+                f"unknown timezone {tz!r}. Use an IANA name like "
+                f"'America/New_York', or omit it for UTC."
+            )
         try:
             kwargs["schedule"] = parse_schedule_spec(spec, tz=tz)
         except CronError as e:

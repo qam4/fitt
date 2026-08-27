@@ -482,6 +482,7 @@ class CronRunner:
             plan_store=self._plan_store,
             retrieval=self._retrieval,
             todos=self._todos,
+            known_aliases=tuple(self._config.aliases),
         )
 
         alias_router = AliasRouter(self._config)

@@ -1329,6 +1329,7 @@ async def chat_completions(request: Request) -> Response:
             plan_store=getattr(request.app.state, "plan_store", None),
             retrieval=getattr(request.app.state, "retrieval_provider", None),
             todos=getattr(request.app.state, "todos", None),
+            known_aliases=tuple(config.aliases),
         )
         # Phase 4.9: pass cfg-derived upstream timeout +
         # request_id into the tool loop so its dispatch can

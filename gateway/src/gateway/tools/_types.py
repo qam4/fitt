@@ -319,6 +319,20 @@ class ToolContext:
     contexts where planning isn't wired; the plan tool fails with a
     readable error when it's missing."""
 
+    known_aliases: tuple[str, ...] = ()
+    """The alias names configured on this gateway.
+
+    Plain strings rather than the Config object, to keep ``_types``
+    import-free. Exists so a tool can reject an alias that doesn't exist
+    *at creation time* instead of letting it fail on every use: an unknown
+    ``agent_alias`` on a recurring cron used to be accepted here and then
+    fail at every firing, forever (Principle 11 — fail loud on detectable
+    misconfiguration, don't silently degrade).
+
+    Empty means "this context can't check", and validation is skipped —
+    the same fail-open convention the other optional fields use, so a test
+    building a minimal context doesn't have to supply an alias list."""
+
     todos: Any = None
     """Phase E — the :class:`~gateway.todos.TodoStore` the ``todo_*``
     tools mutate. Typed ``Any`` to dodge an import cycle. ``None`` in
