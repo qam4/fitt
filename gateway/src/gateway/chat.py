@@ -30,6 +30,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import ValidationError
 
 from .agent_loop import (
+    _MAX_CALLS_PER_TOOL,
     record_gap,
     response_to_dict,
     run_agent_loop,
@@ -715,6 +716,9 @@ async def _run_tool_loop(
             # Loop brake on by default; `loop_brake_enabled: false` in
             # config turns it off (used to A/B its effect).
             loop_brake=(config.loop_brake_enabled if config is not None else True),
+            max_calls_per_tool=(
+                config.max_calls_per_tool if config is not None else _MAX_CALLS_PER_TOOL
+            ),
             record_requests=(config.record_llm_requests if config is not None else False),
         )
 

@@ -75,12 +75,38 @@ _MAX_TOOL_CALL_ITERATIONS = 10
 # keeps repeating past this many corrections, we stop the loop.
 _MAX_REPEATED_CALLS = 3
 
+# Per-tool ceiling on *successful* calls in one turn (2026-08-27).
+#
+# The signature brake above only catches an EXACT (name, args) repeat, and
+# on 2026-08-26 hermes3 slipped nine calls past it: `send_message` with a
+# slightly reworded "did you receive it?" each time, waiting for a user
+# reply that cannot arrive mid-turn. Nine distinct signatures, so
+# `repeated_calls` never moved, and only the iteration cap stopped it — by
+# which point the user had nine pushes and no final reply.
+#
+# Counting by tool NAME catches near-duplicates by construction, without
+# guessing at text similarity (a threshold nobody can tune honestly).
+#
+# The ceiling has to clear legitimate fan-out: `deadline_sweep` calls
+# cron_add three times for three deadlines, and a read-heavy turn may open
+# several files. Five leaves room for both while still stopping a spiral
+# less than halfway to the iteration cap.
+_MAX_CALLS_PER_TOOL = 5
+
 _REPEAT_NOTICE = (
     "You already called {tool} with these exact arguments earlier in this "
     "turn and it SUCCEEDED. It was not run again (repeating it would "
     "duplicate the effect). Its result was: {result}\n"
     "Do not call this tool again. Reply to the user now with your final "
     "answer, based on what you have."
+)
+
+_TOOL_CEILING_NOTICE = (
+    "You have already called {tool} successfully {count} times in this "
+    "turn, which is the limit. It was NOT run again. If you are waiting "
+    "for the user to respond, note that they cannot reply until you finish "
+    "this turn — so stop calling {tool} and give your final answer now, "
+    "based on what you have."
 )
 
 
@@ -562,6 +588,7 @@ async def run_agent_loop(
     artifact_store: ArtifactStore | None = None,
     loop_brake: bool = True,
     max_repeated_calls: int = _MAX_REPEATED_CALLS,
+    max_calls_per_tool: int = _MAX_CALLS_PER_TOOL,
     record_requests: bool = False,
 ) -> AgentLoopResult:
     """Run the tool-use loop to a natural stop.
@@ -622,6 +649,8 @@ async def run_agent_loop(
     # Loop brake state: signatures of calls that already succeeded this
     # turn (-> their result), and how many corrections we've issued.
     succeeded_calls: dict[str, str] = {}
+    # Successful calls per tool NAME, for the near-duplicate ceiling.
+    succeeded_per_tool: dict[str, int] = {}
     # (note, probe) pairs from ToolResult.user_note — see _append_user_notes.
     user_notes: list[tuple[str, str]] = []
     repeated_calls = 0
@@ -738,6 +767,32 @@ async def run_agent_loop(
                 )
                 continue
 
+            # --- loop brake: per-tool ceiling on near-duplicates ---
+            fn_obj = call.get("function")
+            call_name = str(fn_obj.get("name", "")) if isinstance(fn_obj, dict) else ""
+            if loop_brake and succeeded_per_tool.get(call_name, 0) >= max_calls_per_tool:
+                repeated_calls += 1
+                _log.info(
+                    "tool.ceiling_suppressed",
+                    extra={
+                        "tool": call_name,
+                        "session_id": session_key,
+                        "iteration": iteration,
+                        "successes": succeeded_per_tool.get(call_name, 0),
+                    },
+                )
+                working_messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": str(call.get("id") or f"ceiling-{repeated_calls}"),
+                        "content": _TOOL_CEILING_NOTICE.format(
+                            tool=call_name or "that tool",
+                            count=succeeded_per_tool.get(call_name, 0),
+                        ),
+                    }
+                )
+                continue
+
             tool_started = time.perf_counter()
             call_id, result, decision, tool = await execute_tool_call(
                 call,
@@ -805,6 +860,11 @@ async def run_agent_loop(
             # retry after a failure is legitimate progress.
             if loop_brake and not result.is_error:
                 succeeded_calls[signature] = result.payload
+                name_for_count = tool.name if tool else call_name
+                if name_for_count:
+                    succeeded_per_tool[name_for_count] = (
+                        succeeded_per_tool.get(name_for_count, 0) + 1
+                    )
 
             # Facts the user must see whatever the model chooses to say.
             # Collected here rather than emitted immediately so they land

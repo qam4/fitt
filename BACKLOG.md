@@ -180,13 +180,29 @@ The curated ordering - the judgment call a tool can't make for you.
   call; neither system does. A full agent turn per firing is inherent to all
   three designs, so that cost is not a FITT defect.
   _(detail: [observed-issues 2026-08-26](docs/observed-issues.md))_
-- **The loop brake missed a nine-repeat spiral (same run).**
-  `loop_brake_enabled` should suppress a repeated `(name, args)` and stop
-  after 3; `routing_push_now` re-sent nine times before the iteration cap
-  caught it. Almost certainly the documented exact-signature limitation —
-  the confirmation-nag text differed slightly each time. Was a theoretical
-  gap; now observed costing a turn and a 504. Fuzzy matching on the payload,
-  or a per-tool call ceiling regardless of args.
+- **DONE 2026-08-27 — the loop brake now catches near-duplicates.**
+  `routing_push_now` re-sent nine times before the iteration cap caught it:
+  the signature brake keys on exact `(name, args)`, and hermes3 reworded
+  "did you receive it?" each round, so all nine signatures were distinct,
+  `repeated_calls` never moved, and the user got nine pushes and no final
+  reply. The documented exact-signature limitation, now observed costing a
+  whole turn.
+
+  Fixed with a per-tool ceiling on *successful* calls
+  (`Config.max_calls_per_tool`, default 5) rather than fuzzy text matching —
+  counting by tool name catches near-duplicates by construction, where a
+  similarity threshold is a number nobody can tune honestly. The corrective
+  tool result names the real cause ("they cannot reply until you finish this
+  turn"), since waiting for a mid-turn user reply is what the model was
+  actually doing.
+
+  The ceiling had to clear legitimate fan-out — `deadline_sweep` calls
+  cron_add three times — so 5 leaves room while still stopping a spiral at
+  half the iteration budget. It stops as `tool_loop_repeated`, which
+  delivers what it has rather than 504-ing with nothing. Covered by an A/B
+  in `tests/e2e/test_loop_brake.py`, matching the original brake's test
+  shape: ten near-duplicate calls land 5 with the brake on and 10 with it
+  off, and a three-way fan-out passes through untouched.
   _(detail: [observed-issues 2026-08-26](docs/observed-issues.md))_
 - **The planning experiment has its target at last (same run).**
   `deadline_sweep` fails 0-of-3 flat on hermes3 while gemma4 passes it flat.

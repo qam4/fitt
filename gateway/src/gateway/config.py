@@ -321,6 +321,20 @@ class Config(BaseModel):
     by default. Set false to A/B its effect or restore the old
     behaviour."""
 
+    max_calls_per_tool: int = 5
+    """Per-tool ceiling on *successful* calls in one turn (2026-08-27).
+
+    The signature brake above only catches an exact (name, args) repeat.
+    hermes3 slipped nine `send_message` calls past it by rewording "did you
+    receive it?" each time — nine distinct signatures, waiting for a user
+    reply that cannot arrive mid-turn, stopped only by the iteration cap
+    after nine pushes and no final reply. Counting by tool *name* catches
+    near-duplicates without guessing at text similarity.
+
+    Must clear legitimate fan-out: `deadline_sweep` calls cron_add three
+    times, and a read-heavy turn may open several files. Raise it if a real
+    turn hits the ceiling; only applies when `loop_brake_enabled`."""
+
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
     # Phase 4.11 — web search backend selection. Operator picks
