@@ -298,12 +298,20 @@ def _granted_cron_snapshot() -> dict:
             {"tool": "web_search", "session": "cron:abc123:1756", "decision": "allow", "ok": True},
         ],
         "agent_messages": [
+            # From another scenario in the same run: must not be shown as
+            # this firing's delivery.
+            {
+                "kind": "agent_message",
+                "title": "",
+                "body": "baste the roast",
+                "session_key": "e2e-notify-0",
+            },
             {
                 "kind": "agent_message",
                 "title": "tech headline watch",
                 "body": "Today's headline: a new open-weights model release.",
                 "session_key": "cron:abc123:1756",
-            }
+            },
         ],
         "event_kinds": ["cron_fired", "agent_message"],
     }
@@ -348,6 +356,21 @@ def test_cron_firing_section_excludes_other_sessions_calls() -> None:
 
     # Two web_search calls in the snapshot, exactly one in a cron session.
     assert "Tools the firing called (1)" in p
+
+
+def test_cron_firing_section_excludes_other_sessions_deliveries() -> None:
+    """Same filter, the half I forgot.
+
+    ``agent_messages`` shipped unfiltered on 2026-08-26, so a firing was
+    shown every *other* scenario's deliveries. A blind re-judge caught it
+    the same day: it failed ``reminder_not_executed`` because the firing
+    section listed "oven basting" and a WiFi password, which belonged to
+    the ``notify`` and ``routing_push_now`` scenarios. The judge read the
+    section correctly; the section was contaminated."""
+    p = build_judge_prompt(_innocuous_turn_ji())
+
+    assert "open-weights model release" in p  # the firing's own delivery
+    assert "baste the roast" not in p  # another scenario's
 
 
 def test_attribution_note_says_an_empty_tool_list_may_still_mean_work() -> None:

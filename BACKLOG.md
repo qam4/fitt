@@ -493,7 +493,32 @@ The curated ordering - the judgment call a tool can't make for you.
   can only mean anchored, which is the historical fact rather than a
   default.
 
-  **The replay is now possible — and the six original cases are not.**
+  **MEASURED 2026-08-27, and the premise does not hold.** 17 hermes3
+  bundles re-judged both ways on identical evidence, same pinned judge:
+  **2 flipped, neither in the predicted direction.**
+
+  - `routing_push_now`: objective PASS, anchored FAIL, blind **PASS**.
+    Blind was *more lenient* — it saw the nine-iteration spiral and passed
+    anyway. The anchored judge was the better one here, which is the
+    opposite of what this item assumed.
+  - `reminder_not_executed`: objective PASS, anchored PASS, blind **FAIL** —
+    and blind was right for a reason that had nothing to do with anchoring:
+    the firing section listed "oven basting" and a WiFi password from other
+    scenarios. That was a bug in the same-day cron-firing render
+    (`agent_messages` wasn't session-filtered while `audit_calls` was).
+    Fixed, with a test.
+
+  So: **don't reach for `--judge-blind` by default.** Across 17 cases it
+  changed two verdicts, made one worse, and the other flip was really a
+  contaminated-evidence bug that any judge would have tripped on. The
+  original "anchored rubber-stamps a wrong harness verdict" framing came
+  from six historical sightings; on fresh measurement the anchored judge
+  disagreed with `objective=PASS` four times across two runs, so it is not
+  the pushover the item described. The flag stays — it's cheap and it earned
+  its keep as an investigation tool — but as a deliberate probe, not a
+  default, and not something to build further on.
+
+  _Historical note: the six original cases were unrecoverable._
   Chasing them exposed a second defect: the harness built each evidence
   bundle, handed it to the judge and dropped it, so no verdict was ever
   revisitable. Re-judging meant re-driving a non-deterministic DUT, which

@@ -203,7 +203,24 @@ def _render_cron_firing(snap: dict[str, Any]) -> list[str]:
         else []
     )
     messages = snap.get("agent_messages")
-    pushed = [m for m in messages if isinstance(m, dict)] if isinstance(messages, list) else []
+    # Filtered by session for the same reason the audit calls are: the
+    # event log spans the whole eval run, so an unfiltered list hands a
+    # firing every other scenario's deliveries. Shipped unfiltered on
+    # 2026-08-26 and caught the same day by a blind re-judge, which read
+    # the contaminated section correctly and failed
+    # `reminder_not_executed` for "firing a completely unrelated set of
+    # messages (oven basting, WiFi password...)" — those belonged to the
+    # notify and routing_push_now scenarios. The judge was right about
+    # what it was shown; what it was shown was wrong.
+    pushed = (
+        [
+            m
+            for m in messages
+            if isinstance(m, dict) and str(m.get("session_key", "")).startswith("cron:")
+        ]
+        if isinstance(messages, list)
+        else []
+    )
 
     if not fired and not pushed:
         return []
