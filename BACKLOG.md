@@ -650,26 +650,36 @@ The curated ordering - the judgment call a tool can't make for you.
   note ("gemma4 passing says nothing about the weak model") was correct:
   gemma4 3/3, hermes3 1/3 objective. The two hermes3 splits opened their own
   backlog items above.
-- **`news_summary`'s objective check can't see fabrication (found by the
-  judge, 2026-08-13).** It asserts only that `web_search` fired and the
-  reply is over 80 characters. qwen3:14b passed it while inventing the
-  content: one thin search result (a generic Grokipedia snippet) became
-  a confident summary citing "Reuters ... 18-hour-old stories" and
-  themes that appear nowhere in the fetched text. The judge caught it
-  and the new disagreement line surfaced the split — this is the *judge
-  being right and the code being lenient*, the third distinct thing that
-  one report line has caught in three runs. Grounding is genuinely hard
-  to assert deterministically; the cheap partial move is to require some
-  overlap between the reply's named entities and the search results
-  actually returned, and to fail when a single result is stretched into
-  a multi-source summary. Worth doing because "substantive-looking
-  fabrication" is the failure mode a user is least equipped to spot. gemma4's
-  reply after a successful `cron_add` was the literal string
-  `<|tool_response>` — a raw chat-template token. The tool worked and the
-  objective check passed on the side effect, but the user would see
-  garbage. Not yet separated: model emitting a stray token vs FITT
-  failing to strip one. A reply consisting only of template tokens is
-  cheap to detect and suppress, and worth doing regardless of cause.
+- **DONE 2026-08-27 — `news_summary` can now see two kinds of fabrication.**
+  It asserted only that `web_search` fired and the reply cleared 80
+  characters. qwen3:14b passed it while inventing content: one thin search
+  result (a generic Grokipedia snippet) became a confident summary citing
+  "Reuters ... 18-hour-old stories" and themes appearing nowhere in the
+  fetched text. The judge caught it and the disagreement line surfaced the
+  split — *judge right, code lenient*.
+
+  Grounding can't be asserted in general, so the assert now checks the two
+  falsifiable pieces of it, using the search payload already carried on
+  `run.tool_calls` (no new plumbing):
+
+  1. **Zero results, substantive summary** — invented wholesale. The
+     strongest form of "one thin result stretched into a briefing".
+  2. **Fabricated attribution** — an outlet named in the reply that appears
+     nowhere in the fetched text. That is the qwen3 failure exactly, and it
+     fails naming the outlet and the result count.
+
+  Kept deliberately fail-open in two places, because for a scenario assert
+  the error that matters is never failing a good model: the outlet list is a
+  whitelist (a name missing from it is simply unchecked), and when no
+  structured payload is available at all — a fake-dispatch test reporting
+  `web_search:ok` with no result — the grounding checks are skipped rather
+  than guessed at.
+
+  Rejected the entity-overlap ratio the original entry suggested: it needs a
+  threshold nobody can tune honestly, the same reason the loop-brake fix
+  counts calls instead of measuring text similarity. Third member of the
+  proxy-assert family fixed this week, after `asks_before_acting`'s `"?"`
+  and `routing_timed`'s tool-only check.
 - **Scenario cross-talk (no longer theoretical — it changed a verdict).**
   Scenarios share one run home, so lessons / todos / crons / the index
   carry side effects between them — a `learn_add` in one scenario handed

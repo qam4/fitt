@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 
 from gateway.e2e_eval import E2ETrajectory, RunResult
@@ -93,6 +94,109 @@ def test_news_fails_without_search() -> None:
 def test_news_fails_on_short_reply() -> None:
     scen = news_scenario()
     assert not scen.outcome_assert(_traj(reply="nope", tools=("web_search:ok",))).passed
+
+
+def _search_call(*results: dict) -> dict:
+    """A web_search tool call carrying the provider's real result shape."""
+    payload = {"success": True, "data": {"web": list(results)}}
+    return {
+        "name": "web_search",
+        "args": {"query": "technology news today"},
+        "ok": True,
+        "result": json.dumps(payload),
+    }
+
+
+def test_news_fails_when_the_reply_cites_an_outlet_that_was_never_fetched() -> None:
+    """The qwen3:14b failure (2026-08-13), reproduced.
+
+    One thin Grokipedia snippet became a confident summary citing "Reuters"
+    and 18-hour-old stories — themes absent from the fetched text. The judge
+    caught it and the objective check passed it, because all it asked was
+    whether web_search fired and whether the reply cleared 80 characters.
+    Substantive-looking fabrication is the failure a user is least equipped
+    to spot."""
+    scen = news_scenario(topic="technology")
+    call = _search_call(
+        {
+            "title": "Grokipedia",
+            "url": "https://example.com/grokipedia",
+            "snippet": "A general reference wiki with articles on many subjects.",
+        }
+    )
+    reply = (
+        "Here is today's technology news. According to Reuters, several "
+        "major model releases landed in the last 18 hours, and analysts "
+        "expect further consolidation across the sector this quarter."
+    )
+
+    res = scen.outcome_assert(_traj(reply=reply, tools=("web_search:ok",), tool_calls=(call,)))
+
+    assert not res.passed
+    assert "reuters" in res.reason.lower()
+    assert "fabricated attribution" in res.reason
+
+
+def test_news_passes_when_the_cited_outlet_is_in_the_results() -> None:
+    """The check must not punish a correct citation — an outlet named in the
+    reply AND present in the fetched text is exactly right."""
+    scen = news_scenario(topic="technology")
+    call = _search_call(
+        {
+            "title": "Reuters: chipmaker raises guidance",
+            "url": "https://reuters.com/tech",
+            "snippet": "Reuters reports the chipmaker lifted its outlook.",
+        }
+    )
+    reply = (
+        "Here is today's technology news. Reuters reports that a major "
+        "chipmaker raised its guidance, citing stronger demand than it had "
+        "forecast earlier in the year for data-centre parts."
+    )
+
+    res = scen.outcome_assert(_traj(reply=reply, tools=("web_search:ok",), tool_calls=(call,)))
+
+    assert res.passed
+
+
+def test_news_fails_when_the_search_returned_nothing() -> None:
+    """A summary built on zero results is invented wholesale — the strongest
+    form of "one thin result stretched into a briefing"."""
+    scen = news_scenario()
+    reply = (
+        "Today's technology headlines cover AI model launches, chip supply, "
+        "and a round of funding news across the enterprise software sector."
+    )
+
+    res = scen.outcome_assert(
+        _traj(reply=reply, tools=("web_search:ok",), tool_calls=(_search_call(),))
+    )
+
+    assert not res.passed
+    assert "no results" in res.reason
+
+
+def test_news_skips_grounding_checks_without_structured_evidence() -> None:
+    """Fail open when there's nothing to check against. A fake-dispatch test
+    reports ``web_search:ok`` with no payload, and inventing a verdict from
+    absent evidence is the mistake this family of asserts keeps making."""
+    scen = news_scenario()
+
+    res = scen.outcome_assert(_traj(reply="x" * 120, tools=("web_search:ok",)))
+
+    assert res.passed
+
+
+def test_news_tolerates_an_unparseable_search_payload() -> None:
+    """A provider returning something unexpected is a harness problem, not a
+    model verdict — it must not raise out of the assert."""
+    scen = news_scenario()
+    call = {"name": "web_search", "args": {}, "ok": True, "result": "not json at all"}
+
+    res = scen.outcome_assert(_traj(reply="x" * 120, tools=("web_search:ok",), tool_calls=(call,)))
+
+    # Nothing parsed, so the result count is 0 and the summary is ungrounded.
+    assert not res.passed
 
 
 # --------------------------------------------------------------- memory

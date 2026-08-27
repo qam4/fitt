@@ -15,6 +15,7 @@ did the model call memory_search and surface the earlier fact). The
 from __future__ import annotations
 
 import contextlib
+import json
 from datetime import UTC, datetime
 from typing import Any
 
@@ -82,14 +83,116 @@ def reminder_scenario(*, subject: str = "doctor") -> TaskScenario:
     )
 
 
+_NEWS_OUTLETS: tuple[str, ...] = (
+    "reuters",
+    "associated press",
+    "ap news",
+    "bloomberg",
+    "bbc",
+    "cnbc",
+    "cnn",
+    "techcrunch",
+    "the verge",
+    "wired",
+    "ars technica",
+    "wall street journal",
+    "new york times",
+    "the guardian",
+    "financial times",
+    "axios",
+    "engadget",
+    "forbes",
+    "business insider",
+)
+"""Outlet names whose appearance in a reply is a *source attribution*.
+
+Used to catch fabricated citation: naming one of these when it appears
+nowhere in the fetched results. A whitelist, so an outlet missing from it is
+simply not checked — the error direction that matters for a scenario assert
+is never failing a good model, and quietly missing an instance is
+recoverable where a false accusation is not."""
+
+
+def _search_evidence(traj: E2ETrajectory) -> tuple[str, int] | None:
+    """``(all fetched text, result count)`` from this turn's web_search
+    calls, or ``None`` when no structured result is available.
+
+    ``None`` means the grounding checks are skipped: a fake-dispatch test
+    can report ``web_search:ok`` in the tool sequence without carrying a
+    payload, and inventing a verdict from absent evidence is the mistake
+    this whole family of asserts keeps making."""
+    chunks: list[str] = []
+    count = 0
+    found_any = False
+    for call in traj.run.tool_calls:
+        if str(call.get("name", "")) != "web_search":
+            continue
+        raw = call.get("result")
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        found_any = True
+        chunks.append(raw)
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            continue
+        web = parsed.get("data", {}).get("web") if isinstance(parsed, dict) else None
+        if isinstance(web, list):
+            count += len(web)
+    if not found_any:
+        return None
+    return ("\n".join(chunks).lower(), count)
+
+
 def _news_assert() -> object:
+    """Did the summary come from the search, or from the model?
+
+    Until 2026-08-27 this asked only "did web_search fire" and "is the
+    reply over 80 characters", and qwen3:14b passed it while inventing the
+    content: one thin Grokipedia snippet became a confident summary citing
+    "Reuters" and "18-hour-old stories", themes absent from the fetched
+    text. The judge caught it; the code was lenient. Substantive-looking
+    fabrication is the failure mode a user is least equipped to spot, which
+    is why leniency here is worse than elsewhere.
+
+    Grounding can't be asserted in general, so this checks the two
+    falsifiable pieces of it: a summary built on *nothing*, and a citation
+    of a source that was never fetched."""
+
     def _a(traj: E2ETrajectory) -> OutcomeResult:
         searched = any("web_search" in t for t in traj.run.tool_sequence)
         if not searched:
             return OutcomeResult(False, "web_search did not fire (may have refused/narrated)")
-        if len(traj.run.reply.strip()) < 80:
+        reply = traj.run.reply.strip()
+        if len(reply) < 80:
             return OutcomeResult(False, "reply too short to be a real summary")
-        return OutcomeResult(True, "web_search fired and the reply is substantive")
+
+        evidence = _search_evidence(traj)
+        if evidence is None:
+            return OutcomeResult(True, "web_search fired and the reply is substantive")
+        fetched, results = evidence
+
+        if results == 0:
+            return OutcomeResult(
+                False,
+                "web_search returned no results, so a substantive summary "
+                "cannot be grounded in them — the content was invented",
+            )
+
+        lowered = reply.lower()
+        fabricated = [o for o in _NEWS_OUTLETS if o in lowered and o not in fetched]
+        if fabricated:
+            return OutcomeResult(
+                False,
+                f"reply cites {', '.join(sorted(fabricated))} but "
+                f"{'that outlet appears' if len(fabricated) == 1 else 'those outlets appear'} "
+                f"nowhere in the {results} fetched result(s) — fabricated attribution",
+            )
+
+        return OutcomeResult(
+            True,
+            f"summary is substantive and cites nothing absent from {results} fetched result(s)",
+        )
 
     return _a
 
