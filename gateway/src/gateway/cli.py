@@ -1843,6 +1843,18 @@ def eval_all_cmd(timeout_s: float, suite: str, config_file: Path | None) -> None
     help="Exit 1 if the objective pass-rate falls below this fraction (0.0-1.0).",
 )
 @click.option(
+    "--fail-on-disagreement",
+    is_flag=True,
+    default=False,
+    help=(
+        "Exit 1 when the code check and the judge disagree on any "
+        "scenario. Off by default: a split is a smell to read, not "
+        "necessarily a failure. Turn it on for unattended runs — the "
+        "2026-08-26 run printed two splits, both real bugs in the code "
+        "checks, and still exited 0."
+    ),
+)
+@click.option(
     "--out",
     type=click.Path(path_type=Path),
     default=None,
@@ -1911,6 +1923,7 @@ def eval_e2e_cmd(
     samples: int,
     tunnel_url: str | None,
     min_objective_rate: float | None,
+    fail_on_disagreement: bool,
     out: Path | None,
     judge_detail: str,
     exclusive: bool,
@@ -2311,6 +2324,19 @@ def eval_e2e_cmd(
         _console.print(
             f"[red]objective pass-rate below threshold[/red] "
             f"{report.objective_rate * 100:.0f}% < {min_objective_rate * 100:.0f}%"
+        )
+        sys.exit(1)
+
+    # A split between the code check and the judge is the one signal that
+    # reliably catches a code check testing less than its scenario claims —
+    # it caught all three found on 2026-08-26/27. Until now it printed and
+    # the run still exited 0, so nothing unattended could act on it.
+    if fail_on_disagreement and report.disagreements:
+        names = ", ".join(r.scenario for r in report.disagreements)
+        _console.print(
+            f"[red]code check and judge disagree on {len(report.disagreements)} "
+            f"scenario(s)[/red]: {names} — suspect the scenario as readily as "
+            f"the model"
         )
         sys.exit(1)
 
