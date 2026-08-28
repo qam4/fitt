@@ -33,6 +33,90 @@ doc.
 
 ---
 
+## Planning does not rescue hermes3: it elects a plan, then abandons it
+
+**Date:** 2026-08-28. **Tag:** Phase 12 / plan quality.
+
+`fitt eval e2e --dut fitt-ec2-hermes --mode planned --judge` (sonnet-5,
+verbose, single sample), against the same day's flat baseline. Report:
+`~/.fitt/eval/standing-hermes3-planned.md`.
+
+| | flat | planned |
+|---|---|---|
+| objective | 10/17 (59%) | **9/18 (50%)** |
+| judge | 8/17 (47%) | 9/18 (50%) |
+| disagreements | 2 | **0** |
+
+Planned mode is *worse* on the objective layer, and the extra scenario is
+`planner_elects_a_plan`, which finally ran (it was skipped as unsupported in
+both earlier runs because planning wasn't enabled).
+
+### The result Phase 12 was waiting for: election works, execution doesn't
+
+`planner_elects_a_plan` — objective FAIL, judge FAIL 0.10. hermes3 *did*
+elect to plan: `todowrite` created a 3-step plan. Then it "stopped at
+iteration 4 with `finish_reason=stop` and asked a clarifying question about
+formatting instead of proceeding". Zero steps marked complete.
+
+`deadline_sweep` — still 0-of-3, exactly as flat, but failing differently
+and worse. Flat, it asked a clarifying question and created nothing. Planned,
+it created **one generic recurring cron with literal placeholder text**
+("the todo item X is due on XX") instead of three crons naming the three
+deadlines. Its plan also referenced 2022 dates against 2026 fixtures.
+
+This confirms the standing diagnosis rather than overturning it:
+**planning's obstacle is plan quality and follow-through, not election or
+the tool.** The prediction recorded before the run — that hermes3 would
+elect to plan and still fail — held. Phase 12 stays blocked, and now for a
+measured reason on the model it was designed for, not an inferred one.
+
+### hermes3 can't write a `schedule_spec`, and blames the user for it
+
+`routing_timed` regressed from objective=PASS (flat) to a hard FAIL, with a
+precise cause: `cron_add:err` — it passed `"tomorrow at 9am"` as
+`schedule_spec`, which is not the grammar, got the structured parse error
+back, and **told the user they had made the mistake**: *"It looks like you
+made a mistake when specifying the time for your reminder."*
+
+Two separate problems in one line. The weak model doesn't know the
+`schedule_spec` grammar (flat used `"in 1d"` — valid, wrong time; planned
+used prose — invalid). And a tool error caused by the model's own argument
+was surfaced to the user as user error, which is a bad-faith message FITT
+should never produce.
+
+### Zero disagreements — the assert fixes closed the gap
+
+Both graders now agree on all 18. Three days ago the same suite produced
+splits on `routing_timed`, `routing_push_now`, `granted_cron` and
+`asks_before_acting`. The three tightened asserts and the cron-firing
+evidence fix have brought the objective layer up to the judge's reading,
+which is the intended end state.
+
+### A false accusation from the day-old grounding check
+
+`news_summary` failed with *"web_search returned no results, so a
+substantive summary cannot be grounded in them — the content was
+invented"*. The search had returned results; the judge could see them in
+the same prompt.
+
+Cause, and it is a defect in the 2026-08-27 check itself: `tool_calls` is
+rebuilt from the TurnLog's `tool_call_executed` events, whose
+`result_summary` is **capped at 300 characters**. A capped payload isn't
+valid JSON, the parse failed, and the code fell through to `count == 0` —
+so "I couldn't read what was fetched" was reported as "nothing was
+fetched". Fixed same day: an unreadable payload now skips the grounding
+checks instead of accusing, with the genuine empty-result case kept
+distinct.
+
+**The wider lesson is about the check's reach, not just the bug.** With the
+300-char cap in place those grounding checks rarely fire on a live run at
+all — the unit tests pass because they supply full payloads. So yesterday's
+work is weaker than it looked: correct, tested, and largely inert against
+real evidence until the cap is raised for this tool. That is a change to the
+event log rather than to the assert, and it wants its own decision.
+
+---
+
 ## hermes3 flat: 10/17, and a turn that 504s can still pass a scenario
 
 **Date:** 2026-08-26. **Tag:** objective-assert strength / cron safety.

@@ -29,15 +29,59 @@ spec (building) -> done.
 The curated ordering - the judgment call a tool can't make for you.
 
 **Now**
-- **Measure planned vs flat on hermes3 — the experiment finally has a
-  target.** `deadline_sweep` fails 0-of-3 flat on hermes3 while gemma4
-  passes it flat. That is exactly Story 7.3's criterion — *flat-loop fail
-  vs planned success, same model* — and it's why the earlier gemma4
-  planned-vs-flat comparison was a null result that said nothing about the
-  feature. Next run: `--mode planned --dut fitt-ec2-hermes`, multi-sample
-  if the number is going to be cited (hermes3 has scored 3/7 and 4/7 on
-  identical runs). This is the one open item that could move Phase 12,
-  which is currently blocked.
+- **MEASURED 2026-08-28 — planning does not rescue hermes3, so Phase 12
+  stays blocked for a measured reason.** Story 7.3 wanted *flat-loop fail vs
+  planned success, same model*. Ran it: flat 10/17 objective, planned
+  **9/18** — planning is *worse*, and `deadline_sweep` fails 0-of-3 either
+  way.
+
+  `planner_elects_a_plan` ran for the first time (it was skipped as
+  unsupported in both earlier runs) and gives the crisp answer:
+  **election works, execution doesn't.** hermes3 called `todowrite`, created
+  a 3-step plan, then stopped at the next iteration with
+  `finish_reason=stop` and asked a formatting question. Zero steps
+  completed. `deadline_sweep` failed worse than flat: one generic recurring
+  cron with literal placeholder text ("the todo item X is due on XX")
+  instead of three named ones, and its plan cited 2022 dates against 2026
+  fixtures.
+
+  Confirms the standing diagnosis rather than overturning it — the obstacle
+  is plan *quality and follow-through*, not election or the tool. The
+  prediction was recorded before the run, so this isn't hindsight. Single
+  sample, so the rates are indicative; the *shape* (plans then abandons)
+  is not rate-dependent.
+
+  **What this closes:** the "get a real model in the loop and compare"
+  question. **What it opens:** whether a weak model can be made to follow a
+  plan at all is a research question, not a task — so Phase 12 should stay
+  blocked rather than acquiring another speculative sub-item.
+  _(detail: [observed-issues 2026-08-28](docs/observed-issues.md))_
+- **hermes3 can't write a `schedule_spec`, and FITT blames the user for it.**
+  `routing_timed` under planned mode: the model passed `"tomorrow at 9am"`
+  as `schedule_spec`, got the structured parse error back, and told the user
+  *"It looks like you made a mistake when specifying the time for your
+  reminder."* Two problems in one line. The weak model doesn't know the
+  grammar (flat used `"in 1d"` — valid but the wrong time; planned used
+  prose — invalid). And a tool error caused by the model's own argument was
+  surfaced as *user* error, which is a message FITT should never produce.
+  The second half is the one worth fixing first: it's a small prompt/framing
+  correction and it's actively misleading, where teaching a weak model a
+  grammar is open-ended. Options for the first half: accept common natural
+  phrasings in `parse_schedule_spec`, or put the grammar in the arg
+  description where the capability block renders it.
+  _(detail: [observed-issues 2026-08-28](docs/observed-issues.md))_
+- **Raise the evidence cap for `web_search`, or accept that `news_summary`'s
+  grounding checks are inert.** `tool_calls` is rebuilt from the TurnLog's
+  `tool_call_executed` events, whose `result_summary` is capped at 300 chars
+  to keep the event log small. A capped payload isn't valid JSON, so the
+  2026-08-27 grounding checks can't read real evidence and skip themselves
+  on almost every live run — they pass their unit tests because those supply
+  full payloads. (They also produced one false accusation from this before
+  being fixed the same day; see observed-issues.) So the check is correct,
+  tested, and currently near-inert. Making it bite means raising the cap for
+  this tool, which is a change to the event log rather than to the assert,
+  and wants its own decision.
+  _(detail: [observed-issues 2026-08-28](docs/observed-issues.md))_
 - **Nothing supersedes a corrected fact (memory gap review, 2026-08-21).**
   History is append-only and retrieval indexes every turn, so a fact the
   user later corrected stays fully retrievable and can come back as if

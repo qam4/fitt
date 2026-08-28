@@ -115,31 +115,51 @@ recoverable where a false accusation is not."""
 
 def _search_evidence(traj: E2ETrajectory) -> tuple[str, int] | None:
     """``(all fetched text, result count)`` from this turn's web_search
-    calls, or ``None`` when no structured result is available.
+    calls, or ``None`` when the evidence can't be trusted.
 
-    ``None`` means the grounding checks are skipped: a fake-dispatch test
-    can report ``web_search:ok`` in the tool sequence without carrying a
-    payload, and inventing a verdict from absent evidence is the mistake
-    this whole family of asserts keeps making."""
+    ``None`` means the grounding checks are skipped, and there are two ways
+    to get it. A fake-dispatch test can report ``web_search:ok`` with no
+    payload at all. More importantly, a *real* run's payload is usually
+    **truncated**: ``tool_calls`` is rebuilt from the TurnLog's
+    ``tool_call_executed`` events, whose ``result_summary`` is capped at 300
+    characters to keep the event log small. A capped payload is not valid
+    JSON, so nothing can be concluded from it.
+
+    That distinction was missing on the first cut of this function
+    (2026-08-27) and it produced a false accusation the next day: an
+    unparseable payload fell through to ``count == 0``, and the assert
+    reported hermes3 had invented a summary when the search had in fact
+    returned results the judge could see in the same prompt. Inferring
+    "nothing was fetched" from "I couldn't read what was fetched" is the
+    worst available error for this check, because it accuses a model that
+    behaved correctly.
+
+    Consequence worth knowing: with the 300-char cap in place, these
+    grounding checks rarely fire on a live run. They bite when full evidence
+    is available, and the honest way to make them bite generally is to raise
+    the cap for this tool — a change to the event log, not to this assert."""
     chunks: list[str] = []
     count = 0
-    found_any = False
+    parsed_any = False
     for call in traj.run.tool_calls:
         if str(call.get("name", "")) != "web_search":
             continue
         raw = call.get("result")
         if not isinstance(raw, str) or not raw.strip():
             continue
-        found_any = True
-        chunks.append(raw)
         try:
             parsed = json.loads(raw)
         except ValueError:
+            # Truncated or otherwise unreadable: this call contributes no
+            # usable evidence, and must not be read as "returned nothing".
             continue
         web = parsed.get("data", {}).get("web") if isinstance(parsed, dict) else None
-        if isinstance(web, list):
-            count += len(web)
-    if not found_any:
+        if not isinstance(web, list):
+            continue
+        parsed_any = True
+        chunks.append(raw)
+        count += len(web)
+    if not parsed_any:
         return None
     return ("\n".join(chunks).lower(), count)
 

@@ -187,16 +187,61 @@ def test_news_skips_grounding_checks_without_structured_evidence() -> None:
     assert res.passed
 
 
-def test_news_tolerates_an_unparseable_search_payload() -> None:
+def test_news_does_not_call_an_unreadable_payload_ungrounded() -> None:
+    """The false accusation this cost on 2026-08-28.
+
+    A real run's payload is usually *truncated*: `tool_calls` is rebuilt
+    from the TurnLog's `tool_call_executed` events, whose `result_summary`
+    is capped at 300 chars, so it isn't valid JSON. The first cut let that
+    fall through to `count == 0` and reported hermes3 had invented a summary
+    — while the judge, reading the same prompt, could see the results the
+    search had actually returned.
+
+    Inferring "nothing was fetched" from "I couldn't read what was fetched"
+    is the worst available error here, because it accuses a model that
+    behaved correctly."""
+    scen = news_scenario()
+    truncated = json.dumps({"success": True, "data": {"web": [{"title": "BBC Technology"}]}})[:300]
+    call = {"name": "web_search", "args": {}, "ok": True, "result": truncated}
+
+    res = scen.outcome_assert(
+        _traj(
+            reply="A real summary of today's technology news, at length." * 3,
+            tools=("web_search:ok",),
+            tool_calls=(call,),
+        )
+    )
+
+    assert res.passed, res.reason
+
+
+def test_news_still_fails_on_a_parseable_empty_result_set() -> None:
+    """The genuine zero-results case must survive the fix above — it's the
+    difference between "the search found nothing" and "I can't read what the
+    search found"."""
+    scen = news_scenario()
+    call = {
+        "name": "web_search",
+        "args": {},
+        "ok": True,
+        "result": json.dumps({"success": True, "data": {"web": []}}),
+    }
+
+    res = scen.outcome_assert(_traj(reply="x" * 120, tools=("web_search:ok",), tool_calls=(call,)))
+
+    assert not res.passed
+    assert "no results" in res.reason
+
+
+def test_news_tolerates_junk_instead_of_a_payload() -> None:
     """A provider returning something unexpected is a harness problem, not a
-    model verdict — it must not raise out of the assert."""
+    model verdict — it must neither raise nor accuse."""
     scen = news_scenario()
     call = {"name": "web_search", "args": {}, "ok": True, "result": "not json at all"}
 
     res = scen.outcome_assert(_traj(reply="x" * 120, tools=("web_search:ok",), tool_calls=(call,)))
 
-    # Nothing parsed, so the result count is 0 and the summary is ungrounded.
-    assert not res.passed
+    assert res.passed
 
 
 # --------------------------------------------------------------- memory
