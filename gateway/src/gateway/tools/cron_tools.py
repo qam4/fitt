@@ -26,11 +26,13 @@ from datetime import UTC, datetime
 from typing import Any
 
 from ..cron import (
+    SCRATCH_MAX_CHARS,
     CronError,
     CronJob,
     CronSchedule,
     DuplicateCron,
     UnknownCron,
+    clamp_scratch,
     is_known_timezone,
     parse_schedule_spec,
 )
@@ -302,6 +304,78 @@ def _format_job(job: CronJob) -> str:
 
 
 # --------------------------------------------------------------- implementations
+
+
+_SCHEMA_CRON_REMEMBER: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "text": {
+            "type": "string",
+            "description": (
+                "A short note for the NEXT firing of this same scheduled "
+                f"job to read (max {SCRATCH_MAX_CHARS} characters). Use it "
+                "to record what you just reported, so the next firing can "
+                "tell whether anything changed and stay quiet if not. "
+                "Replaces the previous note."
+            ),
+        },
+    },
+    "required": ["text"],
+    "additionalProperties": False,
+}
+
+
+def _firing_cron_id(session_key: str) -> str | None:
+    """The cron id from a firing's session key, or ``None`` outside one.
+
+    Firing sessions are ``cron:<id>:<ts>``. Deriving the id from the key
+    rather than accepting it as an argument is the whole security design of
+    ``cron_remember``: a firing can only ever write its *own* note, and the
+    tool is structurally unusable from a chat session (where the key is
+    ``main``). An id argument would be one more authority-carrying field
+    enforced only by its handler — the class the 2026-08-27 sweep covered."""
+    if not session_key.startswith("cron:"):
+        return None
+    parts = session_key.split(":")
+    if len(parts) < 3 or not parts[1]:
+        return None
+    return parts[1]
+
+
+async def _tool_cron_remember(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    """Store a note for this cron's next firing."""
+    svc = _get_cron_service(ctx)
+    if svc is None:
+        return ToolResult.error("cron service not available on this gateway")
+
+    text = args.get("text")
+    if not isinstance(text, str):
+        return ToolResult.error("'text' is required and must be a string")
+
+    cron_id = _firing_cron_id(ctx.session_key)
+    if cron_id is None:
+        return ToolResult.error(
+            "cron_remember only works inside a scheduled firing — it stores "
+            "a note for the next run of the job that is firing now, and a "
+            "chat turn has no job to store one against."
+        )
+
+    note = clamp_scratch(text)
+    try:
+        svc.update(cron_id, scratch=note)
+    except UnknownCron:
+        # The job was removed between firing and note (a one-shot that
+        # self-deleted, or an operator cleaning up mid-run). Not worth
+        # failing the turn over.
+        return ToolResult.ok(f"cron {cron_id!r} no longer exists; note not stored")
+    except CronError as e:
+        return ToolResult.error(str(e))
+
+    if len(note) < len(" ".join(text.split())):
+        return ToolResult.ok(
+            f"noted for the next firing (truncated to {SCRATCH_MAX_CHARS} chars): {note}"
+        )
+    return ToolResult.ok(f"noted for the next firing: {note}")
 
 
 def _reject_unknown_alias(alias: str, ctx: ToolContext) -> ToolResult | None:
@@ -580,6 +654,23 @@ def build_cron_tools() -> list[Tool]:
             schema=_SCHEMA_CRON_ADD,
             callable=_tool_cron_add,
             default_bucket=ApprovalBucket.ASK,
+        ),
+        Tool(
+            name="cron_remember",
+            description=(
+                "Leave a short note for the NEXT firing of the scheduled "
+                "job that is running right now. Each firing is a fresh "
+                "session, so this is the only thing that carries over. Use "
+                "it when you are polling something and only want to speak "
+                "when the state has changed: record what you reported, and "
+                "the next firing can compare. Only usable inside a firing, "
+                "and only ever writes the firing job's own note."
+            ),
+            schema=_SCHEMA_CRON_REMEMBER,
+            callable=_tool_cron_remember,
+            # Touches nothing but this cron's own note: no world effect, no
+            # user-visible side effect, and it cannot reach another job.
+            default_bucket=ApprovalBucket.AUTO,
         ),
         Tool(
             name="cron_list",

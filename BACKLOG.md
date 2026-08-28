@@ -281,15 +281,40 @@ The curated ordering - the judgment call a tool can't make for you.
   model ignored it; it's now rendered in the operator's timezone with an
   explicit ask to relay it. Live reply: "it will fire on Wednesday, Aug 19
   at 1:31 PM (Eastern Daylight Time)."
-- **U2's silent monitor re-alerts forever (found by requirements review,
-  2026-08-17).** "Ping me only when the state changes to done or failed"
-  is unsatisfiable as specified: each firing is a fresh session with no
-  memory of the previous one, so once the watched thing reports done,
-  every subsequent check sees done and pings again. Either give a cron a
-  small persistent scratch value it can compare against (last observed
-  state), or make the promise honest and require the cron to disable
-  itself on the terminal state. A shipped requirement that cannot be met
-  is worse than an unimplemented one.
+- **DONE 2026-08-28 — U2's silent monitor can now compare against what it
+  last said.** "Ping me only when the state changes to done or failed" was
+  unsatisfiable as specified: each firing is a fresh session
+  (`cron:<id>:<ts>`) with no memory, so once the watched thing reported done,
+  every later check saw done and pinged again.
+
+  Took the first of the two options this entry offered — a small persistent
+  scratch value. `CronJob.scratch` (capped at 500 chars, whitespace
+  collapsed, since it rides in every firing's prompt) plus a `cron_remember`
+  tool, injected back into the next firing's framing so no read tool is
+  needed. Also makes the operator's own case expressible: "check every
+  minute, tell me at each 25% of progress" needs exactly this.
+
+  **Correction to an earlier reading of this item:** the *staying quiet* half
+  was never missing. `silent: true` plus the agent choosing to call
+  `send_message` already is an opt-in speaking path — FITT's equivalent of
+  OpenClaw's `NO_REPLY`, shaped as opt-in rather than a sentinel. Only
+  cross-firing memory was absent.
+
+  `cron_remember` takes **no id**: it derives which cron to write from the
+  firing's own session key, so a firing cannot reach another job's note and
+  the tool is unusable from a chat turn. That deliberately avoids adding
+  another authority-carrying argument enforced only by its handler — the
+  class the 2026-08-27 sweep was about. Also had to amend the firing framing,
+  which told the model not to call "any other cron tool" and would have
+  talked it out of the new one.
+
+  **Not done — this entry's second option.** A firing still cannot disable
+  itself: `cron_pause` takes an arbitrary id, so granting it would let a
+  firing reach other jobs, and that widening wants its own decision. So
+  "ping me when done and then stop" is expressible only as "ping me when
+  done and then stay quiet", which the scratch value now supports. A test
+  pins that `cron_pause`/`cron_remove`/`cron_add`/`cron_update` stay
+  withheld from firings.
 - **A cron should confirm the schedule it actually parsed.** Same review.
   The `[Current time]` line fixed the old "remind me at 1 PM → 13:00 UTC →
   fires immediately" misparse, but nothing makes FITT *tell the user* what

@@ -131,6 +131,18 @@ def state_side_checks(project: str) -> list[ContractCheck]:
             invalid_args=None,
         ),
         ContractCheck(
+            tool="cron_remember",
+            valid_args=lambda ctx: {"text": "contract fixture note"},
+            skip_reason=(
+                "no valid call exists outside a scheduled firing — the tool "
+                "derives which cron to write from the firing's session key "
+                "(cron:<id>:<ts>) and this suite runs in a plain session, "
+                "which is the point of that design. The refusal-from-a-chat "
+                "path and the write-your-own-cron path are covered in "
+                "test_cron_scratch.py"
+            ),
+        ),
+        ContractCheck(
             tool="learn_add",
             valid_args=lambda ctx: {"text": "contract fixture lesson"},
             side_effect=_assert_lesson_present,

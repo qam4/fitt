@@ -413,6 +413,25 @@ class CronJob:
     """When the current failure streak started, so a notification can say
     *how long* it has been broken. Cleared alongside the counter."""
 
+    scratch: str = ""
+    """A short note this cron's last firing left for its next firing.
+
+    Each firing runs in its own session (``cron:<id>:<ts>``), so nothing
+    carries over — which makes "ping me only when the state *changes*"
+    unsatisfiable as U2 specified it: once the watched thing reports done,
+    every later check sees done and pings again. This is the small
+    persistent value that item asked for, and the same thing the operator's
+    "check every minute, tell me at each 25% of progress" needs, since a
+    firing has to know what it last said to know whether to speak.
+
+    Written only via ``cron_remember``, which derives *which* cron from the
+    firing's own session key rather than taking an id, so a firing cannot
+    write to another cron's note.
+
+    Capped at :data:`SCRATCH_MAX_CHARS`: it is injected into every firing's
+    prompt, so an unbounded note would eat the context budget of exactly
+    the long-running monitors that rely on it."""
+
     last_failure_detail: str = ""
     """The error text the current streak is counting, owned by
     :class:`gateway.cron_runner.CronRunner`.
@@ -502,6 +521,7 @@ class CronService:
         consecutive_failures: int | None = None,
         first_failure_ts: float | None = None,
         last_failure_detail: str | None = None,
+        scratch: str | None = None,
         clear_failure_streak: bool = False,
     ) -> CronJob:
         """Partial update. Returns the post-update record.
@@ -544,6 +564,10 @@ class CronService:
                 job.last_status = last_status
             if last_error is not None:
                 job.last_error = last_error
+            if scratch is not None:
+                # Clamped here as well as at the tool, so any future caller
+                # inherits the cap rather than having to remember it.
+                job.scratch = clamp_scratch(scratch)
             if clear_failure_streak:
                 job.consecutive_failures = 0
                 job.first_failure_ts = None
@@ -696,6 +720,9 @@ def _deserialise(data: dict[str, object]) -> CronJob:
         consecutive_failures=_as_optional_int(data.get("consecutive_failures")) or 0,
         first_failure_ts=_as_optional_float(data.get("first_failure_ts")),
         last_failure_detail=_as_str(data.get("last_failure_detail", "")),
+        # Absent on every cron written before 2026-08-28. Empty is right:
+        # a firing with no note behaves as it always did.
+        scratch=clamp_scratch(_as_str(data.get("scratch", ""))),
     )
 
 
@@ -797,6 +824,22 @@ def _materialise(job: CronJob) -> CronJob:
 
 
 # --------------------------------------------------------------- paths
+
+
+SCRATCH_MAX_CHARS = 500
+"""Cap on :attr:`CronJob.scratch`.
+
+Generous for its purpose ("reported 50% at 14:02") and small enough that
+injecting it into every firing costs nothing meaningful. Truncation is
+silent on the write path but reported back to the model in the tool result,
+so a firing that tried to store an essay learns it stored a prefix."""
+
+
+def clamp_scratch(text: str) -> str:
+    """Normalise and cap a scratch note. Collapses whitespace so a
+    multi-line dump can't reshape the framing block it gets injected into."""
+    collapsed = " ".join(text.split())
+    return collapsed[:SCRATCH_MAX_CHARS]
 
 
 FAILURE_NOTIFY_THRESHOLDS: tuple[int, ...] = (1, 5, 25, 100)

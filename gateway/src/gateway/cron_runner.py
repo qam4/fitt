@@ -62,6 +62,12 @@ FIRING_DEFAULT_TOOLS: frozenset[str] = frozenset(
         "spec_list",
         "spec_read",
         "cron_list",
+        # Lets a polling firing remember what it last reported, which is
+        # what "only tell me when the state changes" requires. Safe to
+        # grant: it writes only the firing job's own note, derived from the
+        # session key, so it cannot reach another cron and has no effect
+        # the user sees.
+        "cron_remember",
         "todo_list",
         "learn_list",
         # The user's own lists. Reversible, visible, and theirs.
@@ -826,6 +832,27 @@ def _build_cron_framing(job: CronJob) -> str:
     else:
         schedule_phrase = kind
 
+    # The note the previous firing left, if any. Named as a mechanism, with
+    # no example sentence — the framing's standing rule, earned when a
+    # naked qwen-coder copied a bracketed example as its actual input.
+    if job.scratch:
+        memory_block = (
+            "\n"
+            f"Note your previous firing left for you: {job.scratch}\n"
+            "Use it to decide whether anything has changed since then. If "
+            "nothing has, say so briefly and do not push a notification. "
+            "When you do report something, call `cron_remember` to record "
+            "what you reported so your next firing can compare.\n"
+        )
+    else:
+        memory_block = (
+            "\n"
+            "Each firing of this job is a fresh session and remembers "
+            "nothing by default. If this job is polling something and "
+            "should only speak when the state changes, call "
+            "`cron_remember` to leave yourself a note for next time.\n"
+        )
+
     return (
         "[Scheduled firing]\n"
         f"You are running as a scheduled agent session for the cron "
@@ -833,7 +860,8 @@ def _build_cron_framing(job: CronJob) -> str:
         "this conversation is the stored prompt the user asked you to "
         "act on at this moment. It is NOT a fresh request to create "
         "or re-create a cron — do not call `cron_add`, `cron_update`, "
-        "or any other cron tool in response to it.\n"
+        "or any cron tool other than `cron_remember` in response to "
+        "it.\n"
         "\n"
         "Respond to the stored prompt the way you would respond to a "
         "fresh chat turn carrying the same text. If it asks for "
@@ -842,6 +870,7 @@ def _build_cron_framing(job: CronJob) -> str:
         "the user wanted to hear out loud, deliver it as a short "
         "natural reply. Do not narrate tool JSON in your reply; "
         "actually call the tool, or don't.\n"
+        f"{memory_block}"
         "\n"
         "Match the user's preferred reply tone. Keep it brief."
     )
