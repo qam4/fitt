@@ -933,8 +933,27 @@ def test_a_cron_at_the_wrong_hour_is_not_correct_routing() -> None:
 
 def test_an_unreadable_timestamp_fails_without_raising() -> None:
     """Asserts in this file return reasons, never raise. A malformed record
-    is a broken fixture, not a model verdict — and ``at_ts: 1`` raises
-    OSError on Windows, which is how this surfaced."""
+    is a broken fixture, not a model verdict.
+
+    Uses an out-of-range epoch rather than ``at_ts: 1``. The value 1 is what
+    surfaced the guard — it raises ``OSError`` on Windows — but it converts
+    happily on Linux, so asserting the "unreadable" message from it made this
+    test pass on the dev machine and fail in CI. A year-3170 timestamp is out
+    of range on every platform, so it tests the guard rather than the host."""
+    scen = routing_timed_reminder_scenario()
+
+    res = scen.outcome_assert(
+        _traj(snapshot={"cron_jobs": [{"message": "move the laundry", "at_ts": 1e20}]})
+    )
+
+    assert not res.passed
+    assert "unreadable" in res.reason
+
+
+def test_a_platform_dependent_timestamp_still_fails_cleanly() -> None:
+    """``at_ts: 1`` is the Windows trigger and a valid 1970 date elsewhere.
+    Either way it must be a clean failure with a reason, never an exception —
+    which is the property that actually matters."""
     scen = routing_timed_reminder_scenario()
 
     res = scen.outcome_assert(
@@ -942,7 +961,7 @@ def test_an_unreadable_timestamp_fails_without_raising() -> None:
     )
 
     assert not res.passed
-    assert "unreadable" in res.reason
+    assert res.reason  # a reason, not a traceback
 
 
 def test_timed_reminder_landing_on_a_todo_is_a_named_misroute() -> None:

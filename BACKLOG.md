@@ -165,6 +165,16 @@ The curated ordering - the judgment call a tool can't make for you.
   that's the global one), and the assert-side discipline now in place —
   attribute side effects to the turn's own `tool_calls` whenever there's no
   keyword to filter the snapshot by.
+- **Check CI after pushing — it was red for two pushes and nobody looked
+  (2026-08-28).** A test asserted a platform-specific message
+  (`datetime.fromtimestamp(1)` raises `OSError` on Windows, converts fine on
+  Linux), so it passed on the dev box and failed on `ubuntu-latest`. The
+  local suite was green both times, which is exactly why "green locally" is
+  not the same signal as "green in CI". Fixed by asserting the property
+  instead of the platform. The habit is the fix here, not more tooling —
+  `gh run list` after a push is one command. Note the symmetry with the
+  entry below: the gap runs both ways, and a Windows leg would have caught
+  the mirror-image bug.
 - **A Windows CI leg — the missing observer (2026-08-10).** FITT deploys on
   Windows; both CI jobs are `ubuntu-latest`. That gap is why the cp1252
   `UnicodeEncodeError` class recurred ~10 times: it can't fail on Linux,
