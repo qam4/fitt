@@ -238,3 +238,95 @@ async def test_both_cron_writers_validate_the_timezone(tool_name: str) -> None:
 
     assert res.is_error
     assert "unknown timezone" in res.payload
+
+
+# ------------------------------------------------- schedule_spec ownership
+
+
+async def test_a_bad_schedule_spec_does_not_blame_the_user() -> None:
+    """The message FITT must never produce (2026-08-28).
+
+    hermes3 passed "tomorrow at 9am" as schedule_spec, got the parse error,
+    and replied "It looks like you made a mistake when specifying the time
+    for your reminder" — blaming the user for an argument the user never
+    wrote. The old error named the valid forms but never said whose value it
+    was, so a weak model read a tool failure as a user failure and handed it
+    onward."""
+    svc = _FakeCronService()
+
+    res = await _tool("cron_add").callable(
+        {"text": "move the laundry", "schedule_spec": "tomorrow at 9am"}, _ctx(svc)
+    )
+
+    assert res.is_error
+    # Says whose value it was.
+    assert "you chose schedule_spec" in res.payload
+    assert "the user did not write it" in res.payload
+    # And forbids the exact response that was observed.
+    assert "Do NOT tell them they made a mistake" in res.payload
+    assert "do NOT ask them to reformat" in res.payload
+    assert svc.added == []
+
+
+async def test_a_bad_schedule_spec_says_what_to_do_next() -> None:
+    """Naming the owner isn't enough — a weak model needs the next action,
+    and the arg description already failed to land the grammar once."""
+    svc = _FakeCronService()
+
+    res = await _tool("cron_add").callable(
+        {"text": "x", "schedule_spec": "next Tuesday-ish"}, _ctx(svc)
+    )
+
+    assert "call this tool again" in res.payload
+    assert "[Current time]" in res.payload
+    # Still carries the underlying grammar from parse_schedule_spec.
+    assert "every" in res.payload
+
+
+async def test_the_error_carries_no_copyable_timestamp() -> None:
+    """Shows the *shape* of the conversion, not a concrete value. A naked
+    qwen-coder once copied a bracketed example through as its literal input,
+    so nothing here may look like a usable answer."""
+    svc = _FakeCronService()
+
+    res = await _tool("cron_add").callable({"text": "x", "schedule_spec": "soon please"}, _ctx(svc))
+
+    assert "<ISO-8601 with offset>" in res.payload
+    # No digits that could be lifted as a timestamp.
+    assert "2026-" not in res.payload
+    assert "T09:00" not in res.payload
+
+
+async def test_cron_update_gives_the_same_ownership_error() -> None:
+    """A spec edited onto an existing cron fails the same way, so the model
+    shouldn't get a different story depending on which tool it reached for."""
+    svc = _FakeCronService()
+    svc.add(
+        type(
+            "J",
+            (),
+            {
+                "id": "c0",
+                "agent_alias": "",
+                "schedule": CronSchedule(kind="every", every_secs=60),
+            },
+        )()
+    )
+
+    res = await _tool("cron_update").callable(
+        {"id": "c0", "schedule_spec": "tomorrow at 9am"}, _ctx(svc)
+    )
+
+    assert res.is_error
+    assert "you chose schedule_spec" in res.payload
+
+
+async def test_a_valid_spec_is_unaffected() -> None:
+    svc = _FakeCronService()
+
+    res = await _tool("cron_add").callable(
+        {"text": "x", "schedule_spec": "in 30 minutes"}, _ctx(svc)
+    )
+
+    assert not res.is_error
+    assert len(svc.added) == 1

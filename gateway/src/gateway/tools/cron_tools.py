@@ -378,6 +378,34 @@ async def _tool_cron_remember(args: dict[str, Any], ctx: ToolContext) -> ToolRes
     return ToolResult.ok(f"noted for the next firing: {note}")
 
 
+def _schedule_error(spec: str, exc: CronError) -> ToolResult:
+    """Reject a schedule spec the *model* wrote, and say whose it was.
+
+    Earned 2026-08-28: hermes3 passed ``"tomorrow at 9am"`` as
+    ``schedule_spec``, got the parse error back, and replied *"It looks like
+    you made a mistake when specifying the time for your reminder"* — blaming
+    the user for an argument the user never wrote. FITT should never produce
+    that message.
+
+    The old error named the valid forms but never said whose value this was,
+    so a weak model read a tool failure as a user failure and handed it
+    onward. Naming the owner and the next action is the cheap half of the
+    fix; teaching the grammar is the open-ended half, and this at least gives
+    a second chance at it after the arg description didn't take.
+
+    Deliberately shows the *shape* of the conversion rather than a concrete
+    timestamp, so nothing here can be copied through as a literal value."""
+    return ToolResult.error(
+        f"invalid schedule: {exc}\n"
+        f"NOTE: you chose schedule_spec={spec!r} — the user did not write it. "
+        "Do NOT tell them they made a mistake and do NOT ask them to reformat "
+        "it. Convert their wording into one of the accepted forms yourself and "
+        "call this tool again. [Current time] in your system prompt gives "
+        "today's date and the local UTC offset, which is what turns a relative "
+        "phrase into an 'at <ISO-8601 with offset>' value."
+    )
+
+
 def _reject_unknown_alias(alias: str, ctx: ToolContext) -> ToolResult | None:
     """Reject an ``agent_alias`` this gateway doesn't have.
 
@@ -434,7 +462,7 @@ async def _tool_cron_add(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     try:
         schedule = parse_schedule_spec(schedule_spec, tz=tz)
     except CronError as e:
-        return ToolResult.error(f"invalid schedule: {e}")
+        return _schedule_error(schedule_spec, e)
 
     silent = bool(args.get("silent", False))
     agent_alias = str(args.get("agent_alias") or "")
@@ -563,7 +591,7 @@ async def _tool_cron_update(args: dict[str, Any], ctx: ToolContext) -> ToolResul
         try:
             kwargs["schedule"] = parse_schedule_spec(spec, tz=tz)
         except CronError as e:
-            return ToolResult.error(f"invalid schedule: {e}")
+            return _schedule_error(spec, e)
 
     if not kwargs:
         return ToolResult.error("nothing to update — no fields supplied")

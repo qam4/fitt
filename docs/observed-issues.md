@@ -84,6 +84,21 @@ used prose — invalid). And a tool error caused by the model's own argument
 was surfaced to the user as user error, which is a bad-faith message FITT
 should never produce.
 
+**The second half fixed same day.** The tool error named the valid forms but
+never said *whose* value it was, so a weak model read a tool failure as a
+user failure and passed it on. It now states ownership ("you chose
+schedule_spec=..., the user did not write it"), explicitly forbids the
+observed response, and names the next action — convert it yourself,
+`[Current time]` carries the date and offset. It shows the shape of the
+conversion rather than a concrete timestamp, so nothing in the message can
+be copied through as a literal value.
+
+The first half stays open, and the fix above changes how to approach it: the
+error is now a second chance at the same lesson the arg description already
+tried to teach, so the next run should show whether a weak model retries
+correctly once told. If it does, neither natural-language parsing nor moving
+the grammar is needed.
+
 ### Zero disagreements — the assert fixes closed the gap
 
 Both graders now agree on all 18. Three days ago the same suite produced

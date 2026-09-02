@@ -56,19 +56,29 @@ The curated ordering - the judgment call a tool can't make for you.
   plan at all is a research question, not a task — so Phase 12 should stay
   blocked rather than acquiring another speculative sub-item.
   _(detail: [observed-issues 2026-08-28](docs/observed-issues.md))_
-- **hermes3 can't write a `schedule_spec`, and FITT blames the user for it.**
-  `routing_timed` under planned mode: the model passed `"tomorrow at 9am"`
-  as `schedule_spec`, got the structured parse error back, and told the user
-  *"It looks like you made a mistake when specifying the time for your
-  reminder."* Two problems in one line. The weak model doesn't know the
-  grammar (flat used `"in 1d"` — valid but the wrong time; planned used
-  prose — invalid). And a tool error caused by the model's own argument was
-  surfaced as *user* error, which is a message FITT should never produce.
-  The second half is the one worth fixing first: it's a small prompt/framing
-  correction and it's actively misleading, where teaching a weak model a
-  grammar is open-ended. Options for the first half: accept common natural
-  phrasings in `parse_schedule_spec`, or put the grammar in the arg
-  description where the capability block renders it.
+- **A weak model still can't write a `schedule_spec` (the user-blaming half
+  is fixed).** `routing_timed` under planned mode: hermes3 passed
+  `"tomorrow at 9am"` as `schedule_spec`, got the structured parse error, and
+  told the user *"It looks like you made a mistake when specifying the time
+  for your reminder."* Two problems in one line.
+
+  **Fixed 2026-08-28 — the message FITT should never produce.** The error now
+  states whose value it was ("you chose schedule_spec=..., the user did not
+  write it"), forbids the observed response ("do NOT tell them they made a
+  mistake, do NOT ask them to reformat"), and names the next action —
+  convert it yourself, `[Current time]` has the date and offset. It shows the
+  *shape* of the conversion (`at <ISO-8601 with offset>`) rather than a
+  concrete timestamp, so nothing in it can be copied through as a literal
+  value.
+
+  **Still open: the model doesn't know the grammar.** Flat mode used
+  `"in 1d"` (valid, wrong time); planned mode used prose (invalid). The arg
+  description already lists the accepted forms and says to prefer an offset-
+  aware ISO string, and it didn't take — so the remaining options are to
+  accept common natural phrasings in `parse_schedule_spec`, or to move the
+  grammar somewhere the model reads more reliably. Note the error message is
+  now a second chance at the same lesson, so re-measure before building
+  either: a model that retries correctly after being told needs neither.
   _(detail: [observed-issues 2026-08-28](docs/observed-issues.md))_
 - **Raise the evidence cap for `web_search`, or accept that `news_summary`'s
   grounding checks are inert.** `tool_calls` is rebuilt from the TurnLog's
