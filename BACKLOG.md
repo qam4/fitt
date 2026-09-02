@@ -80,18 +80,32 @@ The curated ordering - the judgment call a tool can't make for you.
   now a second chance at the same lesson, so re-measure before building
   either: a model that retries correctly after being told needs neither.
   _(detail: [observed-issues 2026-08-28](docs/observed-issues.md))_
-- **Raise the evidence cap for `web_search`, or accept that `news_summary`'s
-  grounding checks are inert.** `tool_calls` is rebuilt from the TurnLog's
-  `tool_call_executed` events, whose `result_summary` is capped at 300 chars
-  to keep the event log small. A capped payload isn't valid JSON, so the
-  2026-08-27 grounding checks can't read real evidence and skip themselves
-  on almost every live run — they pass their unit tests because those supply
-  full payloads. (They also produced one false accusation from this before
-  being fixed the same day; see observed-issues.) So the check is correct,
-  tested, and currently near-inert. Making it bite means raising the cap for
-  this tool, which is a change to the event log rather than to the assert,
-  and wants its own decision.
-  _(detail: [observed-issues 2026-08-28](docs/observed-issues.md))_
+- **WON'T DO 2026-09-02 — don't raise the evidence cap to make
+  `news_summary`'s grounding checks bite.** The checks skip themselves on
+  almost every live run: `tool_calls` is rebuilt from `tool_call_executed`
+  events whose `result_summary` is capped at 300 chars, so the payload isn't
+  parseable JSON. Investigated the ways to fix that — raise the cap globally
+  (bloats the operator's append-only event log), raise it per-tool (special
+  case against a documented contract), read the artifact (none exists; the
+  hoist threshold is 8 KB and a search result is ~1-3 KB), or read the
+  replayed messages from the timeline (only present at `--judge-detail max`,
+  so the objective layer's behaviour would depend on a judge flag).
+
+  All of them are wrong for the same reason: **grounding is a reply-quality
+  property, and the harness assigns that to the judge** — "objective is
+  primary; the judge is the fuzzy quality layer". The judge already catches
+  fabrication reliably; it caught the qwen3 case these checks were written
+  for. Growing the event log so an objective assert can duplicate the judge
+  is the tail wagging the dog, and writing the checks in the first place was
+  pushing the objective layer into the judge's job.
+
+  The checks stay as a cheap opportunistic backstop that fires when full
+  evidence happens to be present. Their docstring now records this decision
+  rather than implying a to-do. **The lesson worth keeping** is the one that
+  generalises: when an objective assert can't see something, first ask
+  whether it is the objective layer's business at all — three of this week's
+  four assert fixes were legitimately objective (a schedule time, a subject
+  probe, a terminated loop), and this one wasn't.
 - **Nothing supersedes a corrected fact (memory gap review, 2026-08-21).**
   History is append-only and retrieval indexes every turn, so a fact the
   user later corrected stays fully retrievable and can come back as if

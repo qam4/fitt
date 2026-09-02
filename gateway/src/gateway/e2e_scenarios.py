@@ -134,10 +134,19 @@ def _search_evidence(traj: E2ETrajectory) -> tuple[str, int] | None:
     worst available error for this check, because it accuses a model that
     behaved correctly.
 
-    Consequence worth knowing: with the 300-char cap in place, these
-    grounding checks rarely fire on a live run. They bite when full evidence
-    is available, and the honest way to make them bite generally is to raise
-    the cap for this tool — a change to the event log, not to this assert."""
+    Consequence, and it is deliberate (decided 2026-09-02): with the
+    300-char cap in place these grounding checks rarely fire on a live run,
+    and that is accepted rather than worked around. Raising the cap was
+    considered and rejected — grounding is a *reply-quality* property, which
+    the harness assigns to the judge ("objective is primary; the judge is
+    the fuzzy quality layer"), and the judge already catches fabrication
+    reliably: it caught the qwen3 case this check was written for. Growing
+    the operator's event log to let an objective assert duplicate the
+    judge's job is the tail wagging the dog.
+
+    So treat this as a cheap opportunistic backstop that fires when full
+    evidence happens to be present, not as the primary detector. The
+    fabrication detector is the judge."""
     chunks: list[str] = []
     count = 0
     parsed_any = False

@@ -125,10 +125,30 @@ distinct.
 
 **The wider lesson is about the check's reach, not just the bug.** With the
 300-char cap in place those grounding checks rarely fire on a live run at
-all — the unit tests pass because they supply full payloads. So yesterday's
-work is weaker than it looked: correct, tested, and largely inert against
-real evidence until the cap is raised for this tool. That is a change to the
-event log rather than to the assert, and it wants its own decision.
+all — the unit tests pass because they supply full payloads. So the work is
+weaker than it looked: correct, tested, and largely inert against real
+evidence.
+
+**Resolved 2026-09-02: accept that, don't engineer around it.** Every way of
+feeding the assert full evidence was investigated and rejected — raise the
+cap globally (bloats the operator's event log), per-tool (special case
+against a documented contract), read the artifact (none exists; the hoist
+threshold is 8 KB and a search result is 1-3 KB), or read the timeline's
+replayed messages (only present at `--judge-detail max`, so an objective
+assert's behaviour would depend on a judge flag).
+
+They fail for one shared reason: **grounding is a reply-quality property,
+and this harness assigns that to the judge** — "objective is primary; the
+judge is the fuzzy quality layer". The judge already catches fabrication; it
+caught the qwen3 case the checks were written for. So the checks were the
+objective layer reaching into the judge's job, and the 300-char cap is a
+symptom of that mismatch rather than an obstacle.
+
+Generalisable version, since this week produced four assert fixes and only
+this one was misconceived: when an objective assert can't see something, ask
+first whether it is the objective layer's business. A scheduled time, a
+subject probe and a terminated loop all are. Whether prose is grounded in
+fetched text is not.
 
 ---
 
