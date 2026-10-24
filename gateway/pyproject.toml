@@ -82,6 +82,9 @@ required-version = ">=0.5"
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+markers = [
+    "real_reachability: let router.dispatch run its real pre-flight reachability gate (stub transport with respx instead; see tests/conftest.py::stub_backend_reachability)",
+]
 filterwarnings = [
     "ignore::DeprecationWarning:litellm.*",
     "ignore::DeprecationWarning:pydantic.*",

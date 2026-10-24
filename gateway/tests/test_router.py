@@ -339,6 +339,7 @@ def _reachability(*, dead: tuple[str, ...], alive: tuple[str, ...]) -> Iterator[
         yield pinged
 
 
+@pytest.mark.real_reachability
 async def test_unreachable_primary_skipped_without_inference_call(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -365,6 +366,7 @@ async def test_unreachable_primary_skipped_without_inference_call(
     assert result.fallback_used is True
 
 
+@pytest.mark.real_reachability
 async def test_all_candidates_unreachable_raises_without_inference_calls(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -385,6 +387,7 @@ async def test_all_candidates_unreachable_raises_without_inference_calls(
     assert exc.value.attempted == [m.id for m in chain]
 
 
+@pytest.mark.real_reachability
 async def test_reachable_backend_still_dispatches(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
