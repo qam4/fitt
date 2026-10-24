@@ -76,7 +76,19 @@ and keeps the HTTP traffic negligible (one small GET per second)."""
 #   Delivering cron_fired gives the user a "✅ cron 'X'" ping
 #   followed two seconds later by the actual reply from the same
 #   cron, which reads as a duplicate. Silently skip it.
-_SKIP_KINDS: frozenset[str] = frozenset({"approval_requested", "approval_resolved", "cron_fired"})
+# - system_pruned: housekeeping marker. Two pruners emit it once
+#   per 24h (history files, and the event log itself), so the
+#   operator got one or two identical "retention worked" messages
+#   every day with nothing actionable in them. Every spec that
+#   introduced the event justifies it in terms of ``fitt inbox``
+#   and never Telegram (phase4.5 tasks 10b, phase5 requirements
+#   4.2, phase5 design, phase5 tasks 13f) — the push was
+#   incidental to Phase 4.5's "every event pushed to Telegram by
+#   default". ``fitt inbox --kind system_pruned`` and the
+#   dashboard still show every prune; only the push is thinned.
+_SKIP_KINDS: frozenset[str] = frozenset(
+    {"approval_requested", "approval_resolved", "cron_fired", "system_pruned"}
+)
 
 
 class _CursorStore:

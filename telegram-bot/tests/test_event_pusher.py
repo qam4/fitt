@@ -414,3 +414,64 @@ async def test_stop_exits_run_loop(tmp_path: Path) -> None:
     pusher.stop()
     await asyncio.wait_for(task, timeout=1.0)
     assert task.done()
+
+
+async def test_system_pruned_is_skipped(tmp_path: Path) -> None:
+    """``system_pruned`` is a housekeeping marker for ``fitt inbox``,
+    not a phone notification.
+
+    Two pruners emit this kind once every 24h -- the history pruner
+    ("History pruned (N file(s))") and the event-log pruner ("Event log
+    pruned") -- so the operator got one or two identical notifications
+    every single day reporting that retention worked as configured.
+    Nothing is actionable in them.
+
+    Every spec that introduced the event justifies it in terms of
+    ``fitt inbox``, never Telegram: phase4.5 tasks 10b ("visible in
+    ``fitt inbox``"), phase5 requirements 4.2 ("so ``fitt inbox`` shows
+    the prune"), phase5 design ("so ``fitt inbox`` sees it alongside the
+    event-pruner's"), and phase5 tasks 13f (``fitt inbox --kind
+    system_pruned``). The push was incidental to Phase 4.5's "every
+    event pushed to Telegram by default", not a deliberate choice.
+
+    The *event* is still written, so ``fitt inbox`` and the dashboard are
+    unaffected -- only the push is thinned, the same contract as a silent
+    cron_completed."""
+    gw = _FakeGateway()
+    gw.queued_responses.append(
+        [
+            _evt(
+                "system_pruned",
+                ts=100.0,
+                title="History pruned (3 file(s))",
+                body="Removed 3 history file(s) older than 90 days.",
+            ),
+            _evt(
+                "system_pruned",
+                ts=110.0,
+                title="Event log pruned",
+                body="Removed 12 entries older than 90 days.",
+            ),
+            _evt("agent_message", ts=150.0, title="", body="still delivered"),
+        ]
+    )
+    _CursorStore(tmp_path / "cursor.json").save(50.0)
+    sent: list[str] = []
+
+    async def _send(user_id: int, _entry: dict[str, Any], text: str) -> None:
+        sent.append(text)
+
+    pusher = EventPusher(
+        gateway=gw,
+        allowlist=frozenset({42}),
+        on_event=_send,
+        cursor_path=tmp_path / "cursor.json",
+    )
+    await _tick(pusher)
+
+    # Neither pruner notification reached the phone.
+    assert len(sent) == 1, f"only the agent_message should be delivered; sent={sent}"
+    assert "still delivered" in sent[0]
+    assert not any("pruned" in s.lower() for s in sent)
+    # Cursor advanced past the skipped entries so they are not re-scanned.
+    assert pusher._last_ts == 150.0
