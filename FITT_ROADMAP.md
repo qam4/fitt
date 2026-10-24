@@ -1582,6 +1582,125 @@ and "Borrow-list updates").
   a tool first." Minutes of work. Lower priority now that
   Phase 4.11's web_search ships.
 
+### Image generation / img2img (prototyped 2026-09-09, NOT scheduled)
+
+Triggered by curiosity, not friction: "can we take a photo and
+make a futuristic version of it?" Prototyped end-to-end outside
+the repo to answer the capability question before any FITT code
+was written. It works. It is **not** scheduled — Memory v1 (9),
+voice (10) and Home Assistant (11) all sit ahead of it, and no
+daily friction is asking for this.
+
+**What the model does.** Z-Image-Turbo (Alibaba Tongyi-MAI, 6B,
+Apache 2.0) via `diffusers`' `ZImageImg2ImgPipeline`. img2img
+feeds the photo's *pixels* through the VAE, so composition,
+viewpoint and layout survive; the prompt only steers re-rendering.
+Two independent inputs meet inside the model — the image never
+becomes text. Z-Image-Edit (instruction editing) exists but
+weights were unreleased as of 2026-08.
+
+**Measured, not inferred:**
+
+- `guidance_scale` **must be 0.0**. This pipeline enables CFG at
+  `guidance_scale > 0` (read from `pipeline_z_image_img2img.py`),
+  *not* `> 1` as its own docstring claims. Any nonzero value
+  doubles compute per step on a model distilled not to need it.
+- 8 steps (distilled). Actual steps run = `strength * steps`.
+- bf16 pipeline occupies **19.8 GB resident**; the 6B transformer
+  alone is ~12 GB. The model card's "fits comfortably in 16G"
+  does not hold for the full bf16 img2img pipeline.
+- A10G (24 GB): load 200-240s, then **4-6s per image**.
+- RTX 5070 Ti Laptop (Blackwell sm_120, 11.9 GB total / 10.7 free):
+  bf16 cannot fit. With torchao fp8 or int8 weight-only
+  quantisation of the transformer plus `enable_model_cpu_offload()`,
+  peak VRAM **8.8 GB** and **12-15s per image**. Plain
+  `enable_sequential_cpu_offload()` (no torchao) works too at
+  ~20s. fp8 and int8 were within run-to-run noise of each other,
+  because torchao ships no compiled Windows wheel so neither gets
+  native FP8 kernels.
+- On Windows an oversubscribed GPU does **not** OOM — the driver
+  silently pages to system RAM and merely gets ~10x slower. This
+  is the single biggest trap; peak VRAM is the diagnostic.
+- gemma4:12b is 7.5 GB, sits 100% on GPU, and captions an image
+  in ~1.3s warm (vision prompt eval ~460 tok/s).
+
+**The constraint that drives the architecture.** gemma4 (7.5 GB)
+and the quantised pipeline (8.8 GB) total 16.3 GB. They cannot
+co-reside on a 12 GB GPU, so the prototype writes the prompt
+first with Ollama `keep_alive: 0`, then loads the pipeline. On a
+24 GB host both stay resident. If FITT ran both on one 12 GB box,
+every image would evict the LLM and every following chat turn
+would reload it — a 20-30s eviction dance per turn.
+
+**Architecture this implies.** Do NOT put the diffusion stack in
+FITT's dependency tree. The working combination is specifically
+torch 2.9.0+cu129 + torchao 0.16.0 on Blackwell, which is a fact
+about one laptop, not about FITT — putting it in `pyproject.toml`
+makes it every machine's problem and breaks Principle 10. Instead:
+a small HTTP service on whichever host owns the GPU, and a thin
+FITT tool that POSTs to it. Exactly the relationship FITT already
+has with Ollama: the gateway has no idea how Ollama was installed.
+A *service* rather than shelling out per request, because load
+(20-240s) dominates generation (~10s) and a warm service amortises
+it. Gate the feature on the existing capability ladder
+(reachability, then a one-shot probe), not on config the user has
+to declare.
+
+**Version matrix, for whoever rebuilds this.** Two constraints
+must hold at once: diffusers' `TorchAoConfig` requires
+torchao >= 0.15.0, and torchao's Python API must support the
+installed torch (https://github.com/pytorch/ao/issues/2919).
+torch 2.9.0 -> torchao 0.16.0 (0.15.0 supports 2.9.1, not 2.9.0).
+`TorchAoConfig` takes an `AOBaseConfig` *instance*
+(`Float8WeightOnlyConfig()`), not a string. Use
+`local_files_only=True`, never `HF_HUB_OFFLINE`, which makes Hub
+metadata calls raise and breaks the quantised load path. A torchao
+built for a newer torch poisons `transformers` and thereby breaks
+the *non*-quantised path too, with a traceback that never mentions
+torchao.
+
+**What FITT would need beyond the service:**
+
+- An image-capable tool result. Today `send_message` is text-only.
+- Telegram photo *receipt* (inbound) — not implemented.
+- Memory / history assume string content, though
+  `ChatMessage.content: Any` already passes multi-part through.
+- A prompt-authoring step. img2img needs a description of the
+  finished scene, and humans phrase requests as instructions
+  ("make it futuristic"), so something must translate. That's the
+  LLM's only real job here — it is a convenience layer, not the
+  mechanism (a hand-written prompt worked fine).
+
+**Capability findings worth not re-deriving:**
+
+- Fidelity is subject-dependent. A building at strength 0.5 is
+  unmistakably the same building with new materials. A face at 0.5
+  is a *different person* in the same pose and clothing — identity
+  lives in fine geometry, which is what noising destroys first.
+  There is no strength where "looks futuristic" and "same person"
+  both hold. Places: usable band 0.5-0.7. People: no band.
+  (Based on a handful of images, one seed — indicative, not a study.
+  The literature measures this properly with ArcFace cosine
+  similarity between input and output embeddings.)
+- gemma4 grounds well and restrains badly. Given only "make it
+  futuristic" it added drones, holographic displays, neon accents
+  and a dramatic/stormy sky to **3 of 3** different subjects
+  (village street, lighthouse, barn) — a genre cliché bundle, not
+  per-image hallucination. Explicit prohibitions in the template
+  did not stop it. A specific instruction ("reclad the timber in
+  white composite panels") behaves far better than a vague one.
+  Untested beyond that one adjective.
+
+**Rough cost.** Service ~1 day. FITT tool plus an image return
+path ~1-2 days. Inbound Telegram photos ~half a day.
+
+**Trigger condition.** "I want to do this from my phone, more than
+once." Until then the prototype covers it.
+
+**Prototype.** `.scratch/zimage/` — gitignored by design, since it
+carries host-specific paths. Deliberately not in the repo; the
+measured numbers and version pins above are the part worth keeping.
+
 ---
 
 ## Testing Philosophy
