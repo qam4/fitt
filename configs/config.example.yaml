@@ -59,6 +59,23 @@ aliases:
 # comfortable. Tune both together.
 upstream_timeout_secs: 300
 
+# Ping each candidate backend (cheap GET, no inference) before
+# dispatching, and skip candidates that are unreachable at the
+# transport level. Default true.
+#
+# Why it exists: upstream_timeout_secs governs the WHOLE call, so a
+# satellite that is powered off or asleep burns the full 300s before
+# the router tries the fallback - a two-candidate chain took about ten
+# minutes to report "couldn't reach any backend". A refused connection
+# fails fast, but a sleeping host behind Tailscale drops the packets
+# and runs the clock out.
+#
+# Costs one sub-second GET per candidate tried (2.5s ceiling). The gate
+# fails OPEN - only a transport error skips a candidate, so a backend
+# that answers 5xx on its liveness endpoint is still dispatched to.
+# Set false to restore the previous behaviour.
+preflight_reachability: true
+
 # ------------------------------------------------------------------
 # Agent-loop no-progress detection (loop brake)
 # ------------------------------------------------------------------

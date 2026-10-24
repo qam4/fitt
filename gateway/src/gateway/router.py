@@ -31,6 +31,7 @@ import structlog
 
 from .config import Backend, Config, ModelConfig
 from .errors import NoBackendAvailable, UnknownAlias
+from .reachability import check_reachable_standalone
 
 _log = structlog.get_logger("fitt.gateway.router")
 
@@ -128,6 +129,32 @@ class AliasRouter:
         except KeyError as e:
             raise UnknownAlias(alias, self._config.alias_names()) from e
 
+    async def _unreachable_detail(self, candidate: ModelConfig) -> str | None:
+        """Return a reason string if ``candidate`` is unreachable at the
+        transport level, or ``None`` to dispatch.
+
+        Deliberately fails OPEN. ``check_reachable`` reports
+        ``reachable=False`` for two very different situations:
+
+        * a transport error (connect refused, connect timeout, DNS) —
+          ``detail`` carries the httpx message. The host is not there;
+          skipping saves the full upstream timeout.
+        * the host answered with 5xx, or the backend kind has no known
+          liveness endpoint (``detail="unknown backend"``). The host IS
+          reachable, or we simply don't know. Dispatching is correct;
+          the real call will produce a properly classified error.
+
+        Only the first case skips. Getting this backwards would take a
+        working backend out of service, which is far worse than the
+        latency this gate exists to remove.
+        """
+        result = await check_reachable_standalone(candidate)
+        if result.reachable:
+            return None
+        if result.detail is None or result.detail == "unknown backend":
+            return None
+        return result.detail
+
     async def dispatch(
         self,
         alias: str,
@@ -152,6 +179,34 @@ class AliasRouter:
 
         for idx, candidate in enumerate(chain):
             attempted_ids.append(candidate.id)
+
+            # Pre-flight reachability gate. ``upstream_timeout_secs``
+            # covers the whole call, so a sleeping host burns all 300s
+            # before we move on; a two-candidate chain took ~10 minutes
+            # to report "couldn't reach any backend". A refused
+            # connection fails fast, but a host asleep behind Tailscale
+            # drops the SYN and runs the clock out.
+            #
+            # This can't be solved with ``httpx.Timeout(connect=...)``:
+            # LiteLLM's ``supports_httpx_timeout()`` honours granular
+            # timeouts only for openai/azure/bedrock and collapses them
+            # to ``timeout.read`` for ollama — the backend that sleeps.
+            if self._config.preflight_reachability:
+                skip_detail = await self._unreachable_detail(candidate)
+                if skip_detail is not None:
+                    _log.info(
+                        "router.candidate_skipped_unreachable",
+                        model=candidate.id,
+                        backend=candidate.backend,
+                        detail=skip_detail,
+                    )
+                    # Synthesize the transport error the dispatch would
+                    # have raised, so ``NoBackendAvailable.__cause__``
+                    # stays populated and chat.py's existing
+                    # classification keeps working unchanged.
+                    last_transport_exc = httpx.ConnectError(skip_detail)
+                    continue
+
             key = secrets.api_key_for(candidate.backend, model_id=candidate.id)
             kwargs = _litellm_kwargs(candidate, key)
             # Phase 4.9: pass the configured upstream timeout so

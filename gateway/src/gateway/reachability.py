@@ -55,6 +55,23 @@ class ReachabilityResult:
     detail: str | None = None
 
 
+async def _status_only(client: httpx.AsyncClient, url: str) -> int:
+    """GET ``url`` and return the status code WITHOUT reading the body.
+
+    Measured 2026-10-24: ``GET https://openrouter.ai/api/v1/models``
+    answers 200 with **789 KB** of JSON (the full model catalogue), in
+    276ms. The probe only ever looks at the status code.
+
+    That was harmless while this ran at boot and on probe, but the
+    router's pre-flight gate calls it on the dispatch path, where
+    pulling the body would mean ~800 KB of wasted transfer per request.
+    ``client.stream`` reads the headers and discards the body when the
+    context exits.
+    """
+    async with client.stream("GET", url) as response:
+        return response.status_code
+
+
 async def check_reachable(
     client: httpx.AsyncClient,
     model: ModelConfig,
@@ -83,19 +100,20 @@ async def check_reachable(
             # Ollama's /api/tags returns the list of local models;
             # cheap and gives us a real answer.
             assert model.endpoint
-            r = await client.get(f"{model.endpoint.rstrip('/')}/api/tags")
-            return ReachabilityResult(model.id, r.status_code < 500, _elapsed_ms())
+            status = await _status_only(client, f"{model.endpoint.rstrip('/')}/api/tags")
+            return ReachabilityResult(model.id, status < 500, _elapsed_ms())
         if model.backend == "openrouter":
             # GET https://openrouter.ai/api/v1/models is
-            # unauthenticated and cheap. If it responds we know
-            # we have network.
-            r = await client.get("https://openrouter.ai/api/v1/models")
-            return ReachabilityResult(model.id, r.status_code < 500, _elapsed_ms())
+            # unauthenticated. If it responds we know we have network.
+            # NOT cheap in bytes (789 KB of catalogue) — hence
+            # ``_status_only``, which never reads the body.
+            status = await _status_only(client, "https://openrouter.ai/api/v1/models")
+            return ReachabilityResult(model.id, status < 500, _elapsed_ms())
         if model.backend == "anthropic":
             # No free ping endpoint; check that the host resolves
             # and responds. 401 here is still "reachable".
-            r = await client.get("https://api.anthropic.com/v1/models")
-            return ReachabilityResult(model.id, r.status_code < 500, _elapsed_ms())
+            status = await _status_only(client, "https://api.anthropic.com/v1/models")
+            return ReachabilityResult(model.id, status < 500, _elapsed_ms())
         if model.backend == "openai":
             # Generic OpenAI-compatible backend (Nvidia NIM, Groq,
             # vLLM, ...). Probe the configured endpoint's /models.
@@ -104,8 +122,8 @@ async def check_reachable(
             # path benefits from it, so add the case here. Any
             # response < 500 (including 401) means "reachable".
             if model.endpoint:
-                r = await client.get(f"{model.endpoint.rstrip('/')}/models")
-                return ReachabilityResult(model.id, r.status_code < 500, _elapsed_ms())
+                status = await _status_only(client, f"{model.endpoint.rstrip('/')}/models")
+                return ReachabilityResult(model.id, status < 500, _elapsed_ms())
     except (httpx.RequestError, AssertionError) as e:
         return ReachabilityResult(model.id, False, _elapsed_ms(), detail=str(e))
     return ReachabilityResult(model.id, False, _elapsed_ms(), detail="unknown backend")

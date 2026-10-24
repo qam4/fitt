@@ -6,11 +6,14 @@ Covers Phase 1 Property 1 (alias routing determinism), Property 6
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
+import respx
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
@@ -271,3 +274,137 @@ def test_property_alias_routing_determinism(alias: str, tmp_path_factory) -> Non
     allowed_ids = {m.id for m in cfg.models}
     for m in chain:
         assert m.id in allowed_ids
+
+
+# ---------- pre-flight reachability gate --------------------------
+#
+# Why these exist: "FITT couldn't reach any backend for <alias>" took
+# minutes to arrive. The router dispatched to each candidate in turn and
+# each dead candidate burned the full ``upstream_timeout_secs`` (300s
+# default), so a two-candidate chain could take ~10 minutes to report a
+# failure. A dead host that *refuses* a connection fails fast, but one
+# that is asleep behind Tailscale *drops* the packets, so the connect
+# attempt runs out the whole clock.
+#
+# A granular ``httpx.Timeout(connect=...)`` cannot fix this: LiteLLM's
+# ``supports_httpx_timeout()`` allows it only for openai/azure/bedrock
+# and collapses it to ``timeout.read`` for everything else -- including
+# ollama, which is the backend that actually goes to sleep.
+#
+# So the gate is a cheap reachability ping before dispatch, reusing
+# ``reachability.check_reachable_standalone`` (2.5s budget, no
+# inference). These tests assert on SELECTION -- which candidates got an
+# inference call -- rather than on wall-clock, so they are
+# deterministic.
+
+
+def _record_acompletion(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Patch LiteLLM and return the list that collects model names."""
+    called: list[str] = []
+
+    async def fake_acompletion(**kwargs: Any) -> _FakeModelResponse:
+        called.append(str(kwargs["model"]))
+        return _FakeModelResponse()
+
+    monkeypatch.setattr("gateway.router.litellm.acompletion", fake_acompletion)
+    return called
+
+
+@contextmanager
+def _reachability(*, dead: tuple[str, ...], alive: tuple[str, ...]) -> Iterator[list[str]]:
+    """Stub backend liveness endpoints at the transport layer.
+
+    Uses respx rather than patching ``httpx.AsyncClient.get``, matching
+    ``test_reachability.py`` and surviving the fact that
+    ``check_reachable`` streams the response rather than calling
+    ``.get`` (it reads the status without downloading the body, because
+    openrouter's catalogue is 789 KB).
+
+    Yields the list of pinged URLs so a test can assert the gate ran."""
+    pinged: list[str] = []
+
+    def _record(request: httpx.Request) -> httpx.Response:
+        pinged.append(str(request.url))
+        return httpx.Response(200, json={"models": []})
+
+    def _refuse(request: httpx.Request) -> httpx.Response:
+        pinged.append(str(request.url))
+        raise httpx.ConnectError("simulated: host is asleep", request=request)
+
+    with respx.mock:
+        for endpoint in alive:
+            respx.get(f"{endpoint.rstrip('/')}/api/tags").mock(side_effect=_record)
+        for endpoint in dead:
+            respx.get(f"{endpoint.rstrip('/')}/api/tags").mock(side_effect=_refuse)
+        yield pinged
+
+
+async def test_unreachable_primary_skipped_without_inference_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The laptop-asleep case: primary unreachable, fallback healthy.
+
+    The primary must NOT receive an inference call. Before the gate it
+    did, and the caller waited out the full upstream timeout on a host
+    that was never going to answer."""
+    cfg = build_test_config(tmp_path, preflight_reachability=True)
+    r = AliasRouter(cfg)
+    chain = r.resolve("fitt-default")
+    dead, alive = chain[0], chain[1]
+    assert dead.endpoint and alive.endpoint and dead.endpoint != alive.endpoint
+
+    called = _record_acompletion(monkeypatch)
+
+    with _reachability(dead=(dead.endpoint,), alive=(alive.endpoint,)):
+        result = await r.dispatch("fitt-default", {"messages": [{"role": "user", "content": "hi"}]})
+
+    assert called == [f"ollama_chat/{alive.model}"], (
+        f"the dead primary must be skipped before any inference call; acompletion saw {called}"
+    )
+    assert result.model_used.id == alive.id
+    assert result.fallback_used is True
+
+
+async def test_all_candidates_unreachable_raises_without_inference_calls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Whole chain asleep: raise NoBackendAvailable having made zero
+    inference calls, and still report every candidate as attempted so the
+    503's ``attempted`` list stays honest."""
+    cfg = build_test_config(tmp_path, preflight_reachability=True)
+    r = AliasRouter(cfg)
+    chain = r.resolve("fitt-default")
+    endpoints = tuple(m.endpoint for m in chain if m.endpoint)
+
+    called = _record_acompletion(monkeypatch)
+
+    with _reachability(dead=endpoints, alive=()), pytest.raises(NoBackendAvailable) as exc:
+        await r.dispatch("fitt-default", {"messages": [{"role": "user", "content": "hi"}]})
+
+    assert called == [], f"no inference call should be made at all; saw {called}"
+    assert exc.value.attempted == [m.id for m in chain]
+
+
+async def test_reachable_backend_still_dispatches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The gate must not change the happy path: a reachable primary is
+    dispatched to, and the reachability ping actually ran (so this test
+    fails if the gate is silently skipped)."""
+    cfg = build_test_config(tmp_path, preflight_reachability=True)
+    r = AliasRouter(cfg)
+    chain = r.resolve("fitt-default")
+    primary = chain[0]
+
+    called = _record_acompletion(monkeypatch)
+
+    assert primary.endpoint
+    with _reachability(dead=(), alive=(primary.endpoint,)) as pinged:
+        result = await r.dispatch("fitt-default", {"messages": [{"role": "user", "content": "hi"}]})
+
+    assert called == [f"ollama_chat/{primary.model}"]
+    assert result.model_used.id == primary.id
+    assert result.fallback_used is False
+    assert any("/api/tags" in u for u in pinged), (
+        f"the reachability gate should have pinged the backend; pinged={pinged}"
+    )

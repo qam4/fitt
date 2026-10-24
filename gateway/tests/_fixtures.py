@@ -24,17 +24,36 @@ PERSONAL_TOKEN = "TEST_TOKEN_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 WRONG_TOKEN = "NOT_THE_RIGHT_TOKEN_XXXXXXXXXXXXXXXXXXXXXXXX"
 
 
-def build_test_config(tmp_path: Path, *, memory_enabled: bool = False) -> Config:
+def build_test_config(
+    tmp_path: Path,
+    *,
+    memory_enabled: bool = False,
+    preflight_reachability: bool = False,
+) -> Config:
     """Build a complete in-memory Config for tests (no YAML files).
 
     By default memory is disabled so Phase 1 tests don't have to deal
     with identity files and history. Phase 2 tests pass
     ``memory_enabled=True`` and get a memory layer rooted under
     ``tmp_path/fitt``.
+
+    ``preflight_reachability`` defaults to **False** here while the
+    production default is True. The primary binding below points at
+    ``http://laptop.tailnet:11434``, a hostname that does not resolve
+    anywhere, so with the gate on every dispatching test silently falls
+    through to the ``qwen-small`` fallback and asserts against the wrong
+    model. That failure reads as "wrong binding", not "you forgot to
+    stub the network", which would cost somebody an afternoon.
+
+    Tests that are *about* the gate turn it on explicitly and stub
+    ``httpx.AsyncClient.get`` — see the pre-flight section of
+    ``test_router.py``. Everything else is testing behaviour downstream
+    of candidate selection and has no business making a DNS query.
     """
     fitt_home = tmp_path / "fitt"
     fitt_home.mkdir(exist_ok=True)
     cfg = Config(
+        preflight_reachability=preflight_reachability,
         server=ServerConfig(host="127.0.0.1", port=8080),
         aliases={
             "fitt-default": "qwen-big",
@@ -82,7 +101,7 @@ def dedent_strip(s: str) -> str:
     return dedent(s).strip()
 
 
-def build_openai_backend_config(tmp_path: Path) -> Config:
+def build_openai_backend_config(tmp_path: Path, *, preflight_reachability: bool = False) -> Config:
     """Build a Config with a single model using the generic `openai` backend.
 
     Used by router tests that need to exercise the OpenAI-compatible
@@ -92,6 +111,10 @@ def build_openai_backend_config(tmp_path: Path) -> Config:
     fitt_home = tmp_path / "fitt"
     fitt_home.mkdir(exist_ok=True)
     cfg = Config(
+        # Off by default: this model's endpoint is a REAL host
+        # (integrate.api.nvidia.com), so leaving the gate on would make
+        # the suite perform live internet calls.
+        preflight_reachability=preflight_reachability,
         server=ServerConfig(host="127.0.0.1", port=8080),
         aliases={"fitt-huge": "nvidia-minimax"},
         models=[

@@ -33,6 +33,70 @@ doc.
 
 ---
 
+## LiteLLM silently discards granular httpx timeouts (so connect timeouts can't be set per-call)
+
+**Date:** 2026-10-24. **Tag:** gateway / timeouts. **Status:** worked
+around, landed.
+
+**Falsified explanation — read this before trying it.** "FITT couldn't
+reach any backend" took minutes to arrive. The obvious fix is to hand
+LiteLLM a granular timeout so the connect phase fails fast while the
+read phase keeps its long ceiling:
+
+```python
+timeout=httpx.Timeout(connect=5.0, read=300.0)
+```
+
+**This does nothing for ollama.** From `litellm/utils.py` (1.96.0, and
+unchanged on `main` as of this date):
+
+```python
+def supports_httpx_timeout(custom_llm_provider: str) -> bool:
+    supported_providers = ["openai", "azure", "bedrock"]
+```
+
+For any provider outside that list, LiteLLM collapses the object to
+`timeout.read` and discards `connect`. No warning, no log line, no
+raise. `ollama` is not on the list — and ollama is the backend that
+actually goes to sleep, so the fix is a no-op exactly where it's needed.
+
+**What it cost.** A source dive to discover it. Shipping it unverified
+would have been worse: a change that measurably did nothing, with a
+plausible rationale attached.
+
+**Second instance of the same class.** `docs/prior-art.md` already
+records LiteLLM ignoring its own `timeout=` kwarg (2026-05-13: 300s
+configured, raised at 903s), which is why `router.dispatch` wraps every
+candidate in `asyncio.wait_for`. Two independent failures in one
+subsystem, both *silent degradations* rather than errors — the inverse
+of Principle 11.
+
+**The rule that falls out:** enforce timeouts at the gateway layer and
+treat anything passed to LiteLLM as advisory. `asyncio.wait_for` guards
+the read side; the pre-flight reachability gate guards connect. Do not
+remove either as a "simplification".
+
+**What was NOT the problem.** The 300s-per-candidate wait was FITT's own
+single `upstream_timeout_secs` covering connect and read together, and
+our `wait_for` already capped it. LiteLLM removed an *option*; it did
+not add delay.
+
+**Fix as landed.** `router.dispatch` pings each candidate via
+`reachability.check_reachable_standalone` (2.5s, no inference) before
+dispatching, and skips transport-level failures. Fails open: a 5xx on a
+liveness endpoint, or an unknown backend kind, still dispatches. Per
+candidate on a dead host: ~300s → ~2.5s. Knob:
+`preflight_reachability` (default true). Also made the probe stream its
+response — openrouter's `/v1/models` is **789 KB**, measured, and the
+probe only reads the status code; it now runs on the dispatch path.
+
+**Still open:** a host that accepts the connection and *then* goes
+silent still costs the full 300s, because connect succeeded. That's the
+2026-06-12 stream-and-buffer idle-timeout item in
+[`FITT_ROADMAP.md`](../FITT_ROADMAP.md) Phase 12+, untouched by this.
+
+---
+
 ## Planning does not rescue hermes3: it elects a plan, then abandons it
 
 **Date:** 2026-08-28. **Tag:** Phase 12 / plan quality.

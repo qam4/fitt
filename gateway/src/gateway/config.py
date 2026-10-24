@@ -304,6 +304,26 @@ class Config(BaseModel):
     # fix. Documented invariant; v1 doesn't enforce it at boot.
     upstream_timeout_secs: float = 300.0
 
+    preflight_reachability: bool = True
+    """Ping each candidate backend (cheap GET, no inference) before
+    dispatching to it, and skip candidates that are unreachable at the
+    transport level.
+
+    Why: ``upstream_timeout_secs`` governs the *whole* call, so a
+    candidate whose host is asleep burns the full 300s before the router
+    moves on — a two-candidate chain took ~10 minutes to report
+    "couldn't reach any backend". A granular
+    ``httpx.Timeout(connect=...)`` cannot fix that, because LiteLLM's
+    ``supports_httpx_timeout()`` honours it only for openai/azure/bedrock
+    and collapses it to ``timeout.read`` for ollama — the backend that
+    actually sleeps.
+
+    Costs one extra sub-second GET per candidate tried (2.5s ceiling,
+    see ``reachability.DEFAULT_REACHABILITY_TIMEOUT_S``). The gate fails
+    OPEN: anything other than a transport error dispatches as before, so
+    a backend that answers 5xx on its liveness endpoint is never skipped.
+    Set false to restore the pre-gate behaviour."""
+
     record_llm_requests: bool = False
     """Record the conversation FITT sends to the model, per iteration, into
     the turn log (kind ``llm_request``). OFF by default and not for normal
