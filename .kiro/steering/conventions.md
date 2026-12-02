@@ -5,19 +5,24 @@ description: Coding and tooling conventions for FITT
 
 # Conventions
 
-## Long-running jobs (kiro-monitor)
+## Long-running jobs (kiro-run, job-monitor)
 
-Pass an explicit output directory **inside the workspace** — use
-`output/<job-id>` — rather than letting runs land in
-`~/.kiro-monitor/runs/`. Logs and status for a run belong where the
-work is, so they're visible in the editor's file tree alongside the code
-that produced them:
+Run commands, long ones included, with kiro-run's `run` (the global
+`kiro-run.md` says how). Its log and status land inside the workspace,
+in `.kiro/runs/<job-id>/` (`output.log`, `status.json`), so they're
+visible in the editor's file tree alongside the code that produced them;
+kiro-run gitignores that folder itself. Its job id is the UTC start time
+and the command's first words (`20261202-181625-uv-run-pytest`).
+
+A job started by hand goes through job-monitor, which kiro-run uses
+too. Pass it an explicit output directory **inside the workspace**, use
+`output/<job-id>`, rather than letting runs land in `~/.job-monitor/runs/`:
 
 ```
-kiro-monitor output/<job-id> <hang_timeout_min> --job-id <job-id> -- <cmd...>
+job-monitor output/<job-id> <hang_timeout_min> --job-id <job-id> -- <cmd...>
 ```
 
-**The job id names the kind of work, not the occasion.** `e2e-eval`,
+**A job id you choose names the kind of work, not the occasion.** `e2e-eval`,
 `pytest`, `build` — stable ids, reused every time that job runs, so a
 rerun overwrites the previous status and log. Do NOT mint
 `e2e-eval2`, `e2e-eval3`: one folder per kind of job stays scannable,
