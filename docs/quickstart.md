@@ -189,8 +189,9 @@ for a NAS.
 
 If you do want it, install Ollama natively on the Hub (not in
 Docker - GPU passthrough to Docker is more trouble than it's worth
-for satellite-on-hub duty), set `OLLAMA_HOST=0.0.0.0`, and pull a
-small model.
+for satellite-on-hub duty), set `OLLAMA_HOST=0.0.0.0` and limit
+port 11434 as in Step 9 (here the only client is the gateway's own
+container), and pull a small model.
 
 The default `config.example.yaml` uses `qwen-coder-small` as the
 fallback for `fitt-default`. If you skip this step, edit
@@ -532,6 +533,10 @@ Note this satellite's `100.x.x.x` IP. You'll use it in step 11.
 
 ## Step 9 - Ollama on the satellite (5 min)
 
+To use another engine instead (llama.cpp, LM Studio, vLLM, ...), see
+[Other inference engines](#other-inference-engines-optional) after
+Step 11.
+
 Install Ollama.
 
 On Windows:
@@ -565,6 +570,45 @@ Then:
    machine; Ollama defaults to listening on loopback only.
 2. Restart Ollama so it picks up the env var (quit from the tray
    on Windows/macOS, or `systemctl restart ollama` on Linux).
+3. **Let only the Hub in.** `0.0.0.0` makes Ollama listen on every
+   network this machine is on, and Ollama has no login: anyone who
+   can reach port 11434 can run, download or delete models. Allow
+   the port from the Hub's addresses only: its LAN IP and its
+   tailnet `100.x.y.z` IP (Step 11 picks which one the Hub uses;
+   allowing both keeps either choice working).
+   - Windows, in an admin PowerShell:
+
+     ```powershell
+     New-NetFirewallRule -DisplayName "Ollama from FITT hub" `
+       -Direction Inbound -Protocol TCP -LocalPort 11434 `
+       -RemoteAddress <hub-lan-ip>,<hub-tailnet-ip> -Action Allow
+     ```
+
+     If Windows once asked whether to let Ollama through the
+     firewall and you allowed it, it made a rule that admits
+     everyone; any matching allow rule lets a connection in, so
+     this one restricts nothing while that one exists. Find it and
+     remove it:
+
+     ```powershell
+     Get-NetFirewallApplicationFilter -Program *ollama* |
+       Get-NetFirewallRule | Format-Table DisplayName, Enabled, Action
+     Remove-NetFirewallRule -DisplayName "<name from that list>"
+     ```
+
+   - Linux with `ufw` (which denies other incoming traffic by
+     default once enabled):
+
+     ```bash
+     sudo ufw allow from <hub-lan-ip> to any port 11434 proto tcp
+     sudo ufw allow from <hub-tailnet-ip> to any port 11434 proto tcp
+     ```
+
+   - macOS: the built-in firewall filters by application, not by
+     source address, so it can't do this. Instead set
+     `OLLAMA_HOST=<this Mac's tailnet 100.x.y.z IP>:11434`, so
+     Ollama listens on the tailnet only, and use the tailnet
+     address in Step 11.
 
 Verify from the **Hub**:
 
@@ -577,6 +621,10 @@ curl http://<satellite-lan-ip>:11434/api/tags
 
 JSON response = good. Connection refused = the env var didn't
 take (most common cause: didn't restart Ollama after setting it).
+
+Then run the same `curl` from another device on your network (a
+phone or another laptop, not the Hub). It must time out or be
+refused. If it returns JSON, the firewall step didn't take.
 Timeout from the **hub shell** but success from a **laptop on
 the tailnet** usually means the hub isn't actually on the tailnet
 for outbound traffic (common on QNAPs with Tailscale installed as
@@ -704,13 +752,127 @@ docker compose logs --tail=50 gateway
 
 They'll name the alias that failed and why.
 
+## Other inference engines (optional)
+
+Steps 9-11 use Ollama, and it is the right default: it downloads
+models, loads and unloads them, and splits a model between GPU and
+system RAM on its own when it doesn't fit. FITT also talks to any
+server that speaks the OpenAI chat API, through its `openai`
+backend. Adding one is a config change, no code.
+
+Reach for another engine when you need something Ollama doesn't
+give you. The usual reason is finer control over what stays on the
+GPU: for a **mixture-of-experts (MoE)** model (one that uses only a
+few of its "expert" sub-networks per word, such as a "35B-A3B"
+model), llama.cpp can keep the experts in system RAM and the rest
+on the GPU, so a model bigger than your VRAM still runs at a usable
+speed. Another reason is a model file Ollama doesn't package. A
+dense model (one that uses all its weights for every word) gains
+little from any of this: whatever sits in RAM is read for every
+word, so it runs many times slower.
+
+| Engine | Runs on | What it adds | With FITT |
+|---|---|---|---|
+| Ollama | Windows, macOS, Linux | Model management; automatic GPU/RAM split | Default (Steps 9-11) |
+| llama.cpp `llama-server` | Windows, macOS, Linux | Any GGUF model file; per-tensor control of the GPU/RAM split (`--n-cpu-moe` for MoE experts); an API key | Tested on Linux |
+| LM Studio | Windows, macOS, Linux | Desktop app to browse and run models; OpenAI-compatible server | Not tested |
+| vLLM | Linux (mainly NVIDIA) | Built for serving many requests at once | Not tested |
+| Strata | Windows, macOS, Linux | Adaptive cache that keeps an MoE model's busiest experts on the GPU; JetBrains, who build on it, report it faster than llama.cpp for those models | Not tested |
+
+About Strata's installer: its README's one-liner downloads a script
+from a personal GitHub account and runs it at once. Prefer a release
+binary from its GitHub releases page, or build it from source.
+
+**What FITT does only with Ollama.** With any other engine:
+
+- `fitt eval e2e` can't clear other models off the GPU or warm the
+  model first (`--exclusive`). Make sure nothing else holds that
+  GPU's memory before you measure.
+- The model entry's `num_ctx` is ignored. Set the context size on
+  the server's command line instead.
+- FITT reports the context window as unknown, and the capability
+  profile has no declared facts (its measured grades still work).
+
+### Example: llama.cpp's `llama-server` on a satellite
+
+1. Get a llama.cpp build for your GPU (the CUDA build for NVIDIA):
+   see [its repository](https://github.com/ggml-org/llama.cpp) for
+   prebuilt binaries and build steps.
+2. Download a GGUF model file, for example from Hugging Face. A
+   model split into parts (`...-00001-of-00002.gguf`) is loaded by
+   naming the first part.
+3. Make a key for it the same way as the Bearer token in Step 5.3.
+4. Start it:
+
+   ```bash
+   llama-server -m <model.gguf> --alias <model-name> \
+     --host <address the hub uses for this machine> --port 8081 \
+     --api-key <key> -c 16384
+   ```
+
+   - `--alias` is the model name the server answers to; FITT's
+     `model:` must match it.
+   - `--host` is the one address the hub reaches this machine on
+     (Step 11), never `0.0.0.0`. `--api-key` makes the server refuse
+     any request without the key; keep it on.
+   - `-c 16384` gives FITT's prompts room, the same window the
+     Ollama entries use (`num_ctx: 16384`).
+   - Recent builds size the GPU/RAM split to the free VRAM on their
+     own. For an MoE model you can set it yourself with
+     `--n-cpu-moe <N>` (keep the experts of the first N layers in
+     RAM).
+5. On the hub, add the model and its key:
+
+   ```yaml
+   # config.yaml
+   models:
+     - id: satellite-llama
+       backend: openai
+       endpoint: http://<address>:8081/v1
+       model: <model-name>
+   ```
+
+   ```yaml
+   # secrets.yaml
+   api_keys:
+     satellite-llama: <key>
+   ```
+
+   The `openai` backend needs a key even for a server that checks
+   none. Without the `api_keys` entry, requests fail with a
+   misleading "OPENAI_API_KEY not set" error; the gateway's boot
+   log names the missing entry.
+6. Check from the hub. With the key it lists `<model-name>`;
+   without it, the server must refuse (401). Only `/health` and the
+   server's own web page answer without a key.
+
+   ```bash
+   curl -H "Authorization: Bearer <key>" http://<address>:8081/v1/models
+   curl -i http://<address>:8081/v1/models
+   ```
+
+Unlike Ollama, `llama-server` isn't installed to start at login: you
+start it yourself, and again after a reboot.
+
+### On Windows
+
+- **One GPU, one engine at a time.** Ollama keeps a model loaded for
+  5 minutes after its last use. Another engine started meanwhile
+  gets that much less VRAM. Run `ollama stop <model>` first.
+- **Make running out of VRAM an error.** Windows doesn't fail when
+  VRAM runs out: the driver quietly uses system RAM and the model
+  runs around ten times slower. In NVIDIA Control Panel -> Manage 3D
+  Settings -> Program Settings, add the engine's `.exe`
+  (`llama-server.exe`, `ollama.exe`, ...) and set **CUDA - Sysmem
+  Fallback Policy** to **Prefer No Sysmem Fallback**.
+
 ## Adding another satellite later
 
 Want to add a second machine (work laptop, second desktop,
 someone else's box)? Just repeat **Part B** on it:
 
 1. Tailscale (step 8).
-2. Ollama + `OLLAMA_HOST=0.0.0.0` (step 9).
+2. Ollama, `OLLAMA_HOST=0.0.0.0` and the firewall rule (step 9).
 3. `ollama pull <some-tag>` (step 10).
 4. On the Hub, add a new model block to `config.yaml` with a new
    `id`, the new satellite's IP, and the tag you pulled. Bind it
@@ -1545,6 +1707,10 @@ otherwise.
 
 - **`OLLAMA_HOST=0.0.0.0`** not taking effect on the satellite:
   you changed the env var but didn't restart Ollama.
+- **The Hub times out on a satellite after the firewall step**: the
+  rule's addresses don't include the one the Hub's requests come
+  from. A Hub using the satellite's LAN IP connects from its own LAN
+  IP; one using the tailnet connects from its `100.x.y.z` IP.
 - **Firewall rule on Public profile**: Windows marked your
   Tailscale interface as Public. Settings -> Network -> Tailscale
   -> Private.

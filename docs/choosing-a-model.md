@@ -495,6 +495,13 @@ realistic step is the actual decision-maker, not the bare one.
   tunnel is only needed for the *gateway* to reach it). Gotcha: the
   SSM session drops periodically ("Bad packet length") — restart the
   tunnel when it does.
+- **Another engine** (llama.cpp's `llama-server`, LM Studio, vLLM,
+  Strata): any server speaking the OpenAI chat API, bound with
+  `backend: openai`. Setup, and what FITT only does with Ollama:
+  [quickstart, Other inference engines](quickstart.md#other-inference-engines-optional).
+  Mostly useful for a mixture-of-experts model bigger than your
+  VRAM; FITT's own measurement of that is in
+  [observed-issues, 2026-12-22](observed-issues.md).
 - **Warm it first.** A cold 7–10GB model can blow the 10s boot-probe
   timeout on its first call. One throwaway `/api/generate` call loads
   it into VRAM so the probe/eval get clean timings.

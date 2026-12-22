@@ -140,7 +140,8 @@ models:
   # --- Local: Ollama on the laptop (high-VRAM compute) ---
   # Replace 100.x.y.z with your laptop's Tailscale IP.
   # `ollama` must be running and `OLLAMA_HOST=0.0.0.0` set on the
-  # laptop so the desktop can reach it.
+  # laptop so the desktop can reach it, with port 11434 limited to
+  # the desktop by a firewall rule (docs/quickstart.md, Step 9).
   - id: qwen-coder-big
     backend: ollama
     endpoint: http://100.x.y.z:11434

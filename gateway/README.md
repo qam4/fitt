@@ -143,9 +143,10 @@ logging:
 
 The `openai` backend is the generic OpenAI-compatible dispatcher:
 use it for Nvidia Build, Groq, Together, Fireworks, LM Studio, a
-local vLLM server, and anything else that speaks the OpenAI schema.
-It requires `endpoint` and picks up its API key from
-`secrets.api_keys.<model-id>` (below).
+local vLLM server, llama.cpp's `llama-server`, and anything else that
+speaks the OpenAI schema. It requires `endpoint` and picks up its API
+key from `secrets.api_keys.<model-id>` (below). Local engines other
+than Ollama: [quickstart, Other inference engines](../docs/quickstart.md#other-inference-engines-optional).
 
 **Client discipline:** the `model` field of a chat-completion request
 MUST be one of the `aliases` keys. Concrete names like
@@ -558,7 +559,8 @@ The laptop's Ollama isn't reachable from the desktop. Check:
    desktop should return JSON.
 3. If step 2 fails: the laptop hasn't picked up
    `OLLAMA_HOST=0.0.0.0`. Quit Ollama from the tray and restart it
-   after setting the env var.
+   after setting the env var. A timeout instead can be the firewall
+   rule not listing the desktop's address (quickstart, Step 9).
 4. Endpoint in `config.yaml` matches the laptop's actual Tailscale IP.
 
 ### `PermissionError: [Errno 13]` on secrets.yaml
