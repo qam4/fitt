@@ -777,11 +777,17 @@ word, so it runs many times slower.
 | llama.cpp `llama-server` | Windows, macOS, Linux | Any GGUF model file; per-tensor control of the GPU/RAM split (`--n-cpu-moe` for MoE experts); an API key | Tested on Linux |
 | LM Studio | Windows, macOS, Linux | Desktop app to browse and run models; OpenAI-compatible server | Not tested |
 | vLLM | Linux (mainly NVIDIA) | Built for serving many requests at once | Not tested |
-| Strata | Windows, macOS, Linux | Adaptive cache that keeps an MoE model's busiest experts on the GPU; JetBrains, who build on it, report it faster than llama.cpp for those models | Not tested |
+| Strata | Windows, macOS, Linux | Adaptive cache that keeps an MoE model's busiest experts on the GPU; loads a raw GGUF and converts it once | Tested on Linux; for an MoE model on a 12 GB budget, about 5x faster than `llama-server` ([observed-issues, 2026-12-22](observed-issues.md)) |
 
 About Strata's installer: its README's one-liner downloads a script
 from a personal GitHub account and runs it at once. Prefer a release
-binary from its GitHub releases page, or build it from source.
+binary with the SHA-256 the release notes list (JetBrains publishes
+builds of it at
+[JetBrains-Hardware/Strata](https://github.com/JetBrains-Hardware/Strata/releases)),
+or build it from source. It listens on `127.0.0.1` by default; for
+the Hub to reach it, give it `--host` (one address, as for
+`llama-server`) and an API key (`--api-key`, or the `STRATA_API_KEY`
+variable).
 
 **What FITT does only with Ollama.** With any other engine:
 

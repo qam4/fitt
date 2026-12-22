@@ -46,10 +46,17 @@ The curated ordering - the judgment call a tool can't make for you.
   placeholder `api_keys` entry for the keyless local server. Ollama
   needed no flag: it split the model between GPU and RAM itself.
 
+  **Strata changes the speed side, not the quality side.** The same Qwen4
+  file on JetBrains' Strata build, same cap: median call 2.8 s (against
+  14.5 s on `llama-server` and 8.5 s for `gemma4:12b`), 44/51 with the
+  same failures as on `llama-server`. So on this budget a big MoE model
+  can be faster than today's binding; it is still not better.
+
   **What would reopen it:** harder scenarios. `gemma4:12b`'s three misses
   are scenarios the bigger models miss too, so the suite has no headroom
   to show a bigger model being better. And the speed figures are EC2's,
-  not the laptop's; only a run there settles speed.
+  not the laptop's; only a run there settles speed (Strata's depends on
+  the PCIe link).
   _(detail: [observed-issues 2026-12-22](docs/observed-issues.md))_
 - **MEASURED 2026-08-28 — planning does not rescue hermes3, so Phase 12
   stays blocked for a measured reason.** Story 7.3 wanted *flat-loop fail vs
@@ -364,6 +371,15 @@ The curated ordering - the judgment call a tool can't make for you.
   reads as "host down". Cause inferred, not checked: the ping times out
   on a busy server. It matters for any slow local model, and FITT would
   report it as an outage. _(detail: [observed-issues 2026-12-22](docs/observed-issues.md))_
+- **`asks_before_acting`'s check fails a reply that asks the right
+  question.** Qwen4 on Strata replied "What should the reminder be for?
+  And just to confirm — 9pm tonight, or 9am tomorrow?" twice, and the
+  check scored both as "asked something but never what to remind
+  about" because `_SUBJECT_QUESTION_MARKERS` doesn't contain that
+  phrasing. The check matches the model's wording, so every model's
+  `asks_before_acting` score in the 2026-12-21/22 trial may be low; the
+  fix is a check that doesn't depend on phrasing, not a longer list.
+  _(detail: [observed-issues 2026-12-22](docs/observed-issues.md))_
 - **`reminder_not_executed` fails 2 of 3 for every model.** In the
   2026-12-21/22 trial, gemma4:12b, gemma4:26b-a4b, gemma4:31b and
   Qwen4-35B-A3B each scored 1/3: the reminder firing called `web_search`

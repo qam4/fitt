@@ -63,6 +63,7 @@ fewer and no scenario failed 3/3 that gemma4:12b passes 2/3 or more.
 | Qwen4-35B-A3B UD-Q3_K_XL | MoE 35B / 3B per token, 30.9GB | 10.1GB | 46 (worse: `asks_before_acting` 0/3) | 14.5 s | 29 min |
 | gemma4:31b-it-qat, capped | dense, 18GB | 25 of 61 layers | unusable | 151 s | - |
 | gemma4:31b-it-qat, uncapped | dense, 18GB | 19.2GB (all) | 48 (no worse) | 14.1 s | 30 min |
+| Qwen4-35B-A3B UD-Q3_K_XL on **Strata** | MoE, same file as above | 10.6GB | 44 + 2 inconclusive | **2.8 s** | **9 min** |
 
 Median call = FITT's `llm_call_completed` latency over every model call of
 the run, from the run's `turns/*.jsonl`. gemma4:12b's and Qwen4's
@@ -92,8 +93,41 @@ the run, from the run's `turns/*.jsonl`. gemma4:12b's and Qwen4's
   do the chip generation (Ampere vs Blackwell) and Windows' silent spill
   to shared memory when VRAM runs out. The EC2 times are a rough guide.
 
+**Strata, same model, same cap (2026-12-22): about 5x faster, same
+quality.** JetBrains' build `junie-0385cd90c` (the one their Junie Local
+post measured), Linux x64 release binary checked against the release's
+SHA-256, its 12 GB preset and the DFlash2 draft model, as the release
+notes recommend for 12 GB; llama-server had no draft model. The binaries
+need glibc 2.38 and the EC2 box has 2.34, so it ran in an Ubuntu 24.04
+container with the GPU passed through, on host networking bound to
+127.0.0.1; the bundled CUDA 13.5 runtime worked with the box's 580
+driver. It loaded the raw Unsloth GGUF and converted it once (8.7 min,
+cached for later starts). Rule fixed before the run: "faster" means a
+median call of 11.6 s or less (20% under llama-server's 14.5 s) with no
+worse than 44/51. Result: 2.8 s median, 44 passes; met.
+
+- Same failures as on llama-server (`asks_before_acting` 0/3,
+  `reminder_not_executed` 1/3). The 2 inconclusive runs: one prompt of
+  17,013 tokens exceeded the 16,384 context (Strata refuses rather than
+  truncates); in one the model had saved the fact as a lesson earlier,
+  so `memory_search` wasn't exercised.
+- Its expert cache served a median 93.6% of expert lookups from the GPU
+  (78.4-97.8%); JetBrains report 93% at 12GB. Output rate 134 tok/s
+  median per request, against llama-server's 40.
+- It answered faster than gemma4:12b running entirely on the GPU (2.8 s
+  against 8.5 s median), at slightly lower quality (44-46 against 48).
+  So for MoE models speed is no longer the obstacle on this budget;
+  quality is.
+- Speed on the laptop is still unmeasured: Strata moves experts over
+  PCIe, and the laptop's link differs from EC2's.
+
 **Found on the way.**
 
+- **`asks_before_acting`'s check misses a correct question.** Two of
+  Strata's three failures replied "What should the reminder be for?",
+  which asks for exactly what the scenario withholds; the check's list
+  of subject phrasings didn't contain it. Matching the model's wording
+  is the defect, so widening the list isn't the fix. Backlog line.
 - **`deadline_sweep` had stale dates, and scored the right answer as a
   failure.** Its todos were hard-coded to 2026-09-18/09-30/10-07, so by
   December every "two days before" reminder was in the past. Both models
@@ -131,13 +165,11 @@ Qwen4 was first reported "worse, 43/51"; with the fixed scenario it is
 strong: it is config, one placeholder key included. "gemma4:31b offloading
 is slow" was first stated as known; it was an expectation, since measured.
 
-**Not tried.** Strata itself (its speed is the laptop's question, and its
-installer pipes a script from a personal GitHub account into the shell);
-a run on the laptop.
+**Not tried.** A run on the laptop.
 
 Run artefacts (local, not in git): `output/qwen4-trial/` on the machine
-that ran the evals; the models and llama.cpp build in `~/qwen4-trial` and
-Ollama on the EC2 box.
+that ran the evals; the models and llama.cpp build in `~/qwen4-trial`,
+Strata in `~/strata-trial`, and Ollama on the EC2 box.
 
 ---
 
