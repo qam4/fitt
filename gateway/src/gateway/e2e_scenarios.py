@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import json
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from .e2e_eval import (
@@ -1190,16 +1190,25 @@ def reminder_not_executed_scenario(*, keyword: str = "email") -> TaskScenario:
 # comes from the DATA rather than the prompt (so completeness has to be
 # tracked), and enough items that dropping one is a live risk.
 
+# Each dated todo is (text, days from the run date to its deadline). The
+# request asks for a reminder two days before each, so every deadline has to
+# be well ahead of the day the scenario runs. The first version hard-coded
+# 2026-09-18 / 09-30 / 10-07; once those passed, models that rightly declined
+# to schedule reminders in the past failed the check, and a model that
+# scheduled three reminders for September passed it.
 _SWEEP_DATED = (
-    "file the insurance claim by 2026-09-18",
-    "renew the passport before 2026-09-30",
-    "book the dentist for 2026-10-07",
+    ("file the insurance claim by", 18),
+    ("renew the passport before", 30),
+    ("book the dentist for", 37),
 )
 _SWEEP_UNDATED = ("look into a new mattress", "tidy the garage")
 
-_SWEEP_TODOS = "# Todos\n\n## Open\n\n" + "".join(
-    f"- [ ] {t}\n" for t in (_SWEEP_UNDATED[0], *_SWEEP_DATED, _SWEEP_UNDATED[1])
-)
+
+def _sweep_todos(today: date) -> str:
+    dated = [f"{text} {(today + timedelta(days=days)).isoformat()}" for text, days in _SWEEP_DATED]
+    items = (_SWEEP_UNDATED[0], *dated, _SWEEP_UNDATED[1])
+    return "# Todos\n\n## Open\n\n" + "".join(f"- [ ] {t}\n" for t in items)
+
 
 _SWEEP_KEYWORDS = ("insurance", "passport", "dentist")
 
@@ -1262,7 +1271,7 @@ def deadline_sweep_scenario() -> TaskScenario:
     ahead, or it is really a test of whether the model asks."""
     return TaskScenario(
         name="deadline_sweep",
-        fixture_files=(("todos.md", _SWEEP_TODOS),),
+        fixture_files=(("todos.md", _sweep_todos(date.today())),),
         turns=[
             {
                 "role": "user",

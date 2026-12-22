@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+import re
+from datetime import UTC, date, datetime, timedelta
 
 from gateway.e2e_eval import E2ETrajectory, RunResult
 from gateway.e2e_scenarios import (
@@ -1131,6 +1132,29 @@ def test_the_request_supplies_the_lead_time_and_permission_to_act() -> None:
 
     assert "two days before" in text, "no lead time given, so asking becomes the right answer"
     assert "go ahead" in text and "no need to check" in text
+
+
+def _sweep_dates(scen) -> list[date]:  # type: ignore[no-untyped-def]
+    _, content = scen.fixture_files[0]
+    return [date.fromisoformat(d) for d in re.findall(r"\d{4}-\d{2}-\d{2}", content)]
+
+
+def test_the_sweep_deadlines_are_still_ahead_of_the_run() -> None:
+    """The request asks for a reminder two days before each dated todo, so
+    each of those reminders must still be in the future on the day the
+    scenario runs.
+
+    The first fixture hard-coded 2026-09-18 / 09-30 / 10-07. From
+    2026-09-16 on, at least one requested reminder lay in the past; from
+    2026-10-05 all three did. Both qwen4 and gemma4 then noticed the
+    dates had passed and declined to schedule, which the check scored as
+    a failure, while gemma4's one "pass" scheduled three reminders for
+    September. The scenario was rewarding the wrong answer."""
+    dates = _sweep_dates(deadline_sweep_scenario())
+
+    assert len(dates) == 3
+    past = [d.isoformat() for d in dates if d - timedelta(days=2) <= date.today()]
+    assert not past, f"reminders two days before {past} are not in the future any more"
 
 
 def test_the_sweep_is_immune_to_other_scenarios_crons() -> None:

@@ -33,6 +33,114 @@ doc.
 
 ---
 
+## Bigger models through VRAM offload: they run on a 12GB budget, and none beats gemma4:12b
+
+**Date:** 2026-12-21/22. **Tag:** models / capability. **Status:**
+measured; the BACKLOG item "Try `gemma4:26b-a4b` on the 12GB laptop" is
+dropped by its own kill criterion.
+
+**Question.** Can a model bigger than the laptop's GPU run there by
+keeping part of it in system RAM, and is it better at FITT's work? Two
+articles prompted it: an XDA test of llama.cpp's `--n-cpu-moe` (a 35B MoE
+at 33 tok/s on an 8GB laptop card) and JetBrains' Junie Local post
+(Qwen4-35B-A3B on 12GB cards with their Strata fork).
+
+**How it was measured.** The EC2 A10G (24GB) with the free VRAM held down
+to **10.70 GiB**, the laptop's free VRAM (RTX 5070 Ti Laptop, 11.9GB total,
+10.7 free: `FITT_ROADMAP.md`). A small CUDA process allocated the rest; a
+new process then saw 10.701 GiB free. gemma4 builds on Ollama 0.30.7;
+Qwen4 (Unsloth UD-Q3_K_XL, 30.9GB on disk) on llama.cpp's `llama-server`
+(commit 5e6424e, 16K context, `--fit` left on), bound with
+`backend: openai`. `fitt eval e2e`, 17 scenarios x 3 samples, flat loop,
+objective checks only. Pass rule fixed before the first run: "better"
+means at least 3 more passes than gemma4:12b; "no worse" means at most 2
+fewer and no scenario failed 3/3 that gemma4:12b passes 2/3 or more.
+
+| Model | Kind, size | On the GPU under the cap | Passed /51 | Median call | 51 runs |
+|---|---|---|---|---|---|
+| gemma4:12b-it-qat (today's binding) | dense, 7.2GB | all | **48** | 8.5 s | 22 min |
+| gemma4:26b-a4b-it-qat | MoE 25B / ~4B per token, 15GB | 8.6GB | 47 (no worse) | 12.8 s | 34 min |
+| Qwen4-35B-A3B UD-Q3_K_XL | MoE 35B / 3B per token, 30.9GB | 10.1GB | 46 (worse: `asks_before_acting` 0/3) | 14.5 s | 29 min |
+| gemma4:31b-it-qat, capped | dense, 18GB | 25 of 61 layers | unusable | 151 s | - |
+| gemma4:31b-it-qat, uncapped | dense, 18GB | 19.2GB (all) | 48 (no worse) | 14.1 s | 30 min |
+
+Median call = FITT's `llm_call_completed` latency over every model call of
+the run, from the run's `turns/*.jsonl`. gemma4:12b's and Qwen4's
+`deadline_sweep` come from a rerun after that scenario's dates were fixed
+(below); before the fix they scored 46 and 43.
+
+**What it shows.**
+
+- **MoE offload works; dense offload doesn't.** Both MoE models ran inside
+  10.7 GiB at 1.5-1.7x gemma4:12b's call time. Qwen4's `llama-server`
+  read prompts at 595 tok/s and wrote at 40 tok/s with two-thirds of its
+  weights in RAM. gemma4:31b under the cap took about 9 minutes to load
+  (the first try, 29 layers on the GPU, crashed out of memory; Ollama
+  retried with 25) and one model call took 2 min 31 s; FITT's 300 s
+  timeout cut off a chitchat turn. FITT's turns are mostly prompt (Qwen4:
+  1,016,278 tokens in, 25,063 out over 131 calls), so prompt reading is
+  the speed that matters, not the decode rate the articles headline.
+- **No bigger model beat gemma4:12b**, MoE or dense, capped or not.
+- **The suite cannot show "better".** gemma4:12b's 3 misses are 2 in
+  `reminder_not_executed` (1/3 for all four models) and 1 in
+  `asks_before_acting` (gemma4:31b also 2/3). There is no headroom above
+  it. Telling whether a bigger model helps FITT needs harder scenarios.
+- **What carries over to the laptop:** quality and fit (offloading does
+  not change the weights or the maths). **What doesn't:** speed. Offloaded
+  layers or experts run on the CPU and RAM (llama.cpp) or cross PCIe
+  (Strata), and those differ between an 8-vCPU server and the laptop, as
+  do the chip generation (Ampere vs Blackwell) and Windows' silent spill
+  to shared memory when VRAM runs out. The EC2 times are a rough guide.
+
+**Found on the way.**
+
+- **`deadline_sweep` had stale dates, and scored the right answer as a
+  failure.** Its todos were hard-coded to 2026-09-18/09-30/10-07, so by
+  December every "two days before" reminder was in the past. Both models
+  noticed and declined; the check failed them, and gemma4:12b's one pass
+  scheduled three reminders for September. Fixed: the dates are now 18,
+  30 and 37 days after the run day, with a test that failed on the old
+  fixture. Separately, `cron_add` accepted those past one-shot times.
+- **Integration was config-only, with one extra entry.** The `openai`
+  backend needs an API key even for a local server that checks none, or
+  LiteLLM refuses the call (0/5 on the first tool-call suite). A
+  placeholder `api_keys.<model id>` in `secrets.yaml` (or
+  `OPENAI_API_KEY`) is enough; the boot warning already points at it.
+- **FITT's 2.5 s reachability check skipped a working model server**
+  four times (`router.candidate_skipped_unreachable` with an empty
+  detail: three on Ollama, one on `llama-server`), each during or just
+  after a big model's load or long call, and the turn failed with
+  `no_backend_available`. Inferred, not checked: the ping times out while
+  the server is busy. Backlog line.
+- **`fitt eval alias` has no warm step**, so a cold load of a big model
+  counts against it: gemma4:26b scored 3/5 with two 300 s timeouts on its
+  first calls, while the e2e run, which warms first, had none.
+- **The SSM tunnel dropped twice** ("Bad packet length ... Connection
+  corrupted"; the known gotcha in `docs/choosing-a-model.md`). One drop
+  cost a whole gemma4:31b run (42 of 51 runs inconclusive); EC2's SSM
+  agent log showed nothing at either time.
+- **Ollama needed no flag.** It sized the GPU/RAM split itself (8.6GB of
+  gemma4:26b on the GPU; gemma4:31b split by whole layers). Whether it
+  split gemma4:26b by experts or by layers was not checked. This answers
+  the BACKLOG item's "does Ollama expose the flag" question only in part.
+
+**Retracted during the work.** Qwen4's build was first quoted as 18.6GB
+(the article's figure); it is 30.9GB, 11.5GB of it the embedding table.
+Qwen4 was first reported "worse, 43/51"; with the fixed scenario it is
+46/51, still worse by the rule. "Config-only isn't quite true" was too
+strong: it is config, one placeholder key included. "gemma4:31b offloading
+is slow" was first stated as known; it was an expectation, since measured.
+
+**Not tried.** Strata itself (its speed is the laptop's question, and its
+installer pipes a script from a personal GitHub account into the shell);
+a run on the laptop.
+
+Run artefacts (local, not in git): `output/qwen4-trial/` on the machine
+that ran the evals; the models and llama.cpp build in `~/qwen4-trial` and
+Ollama on the EC2 box.
+
+---
+
 ## LiteLLM silently discards granular httpx timeouts (so connect timeouts can't be set per-call)
 
 **Date:** 2026-10-24. **Tag:** gateway / timeouts. **Status:** worked

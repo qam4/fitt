@@ -29,6 +29,28 @@ spec (building) -> done.
 The curated ordering - the judgment call a tool can't make for you.
 
 **Now**
+- **MEASURED 2026-12-22 — bigger models run on the 12GB budget through
+  VRAM offload, and none beats `gemma4:12b`; dropped.** The item asked
+  whether `gemma4:26b-a4b` (MoE, 25B total, ~4B per token, 15GB) could
+  run on the laptop with part of it in system RAM, and whether it would
+  measure better. Measured on the EC2 A10G held down to the laptop's
+  10.7 GiB free, 17 e2e scenarios x 3 samples, with `Qwen4-35B-A3B` and
+  `gemma4:31b` alongside: `gemma4:12b` 48/51, `gemma4:26b-a4b` 47/51 (8.6GB
+  on the GPU), `Qwen4-35B-A3B` 46/51 (31GB, on `llama-server`),
+  `gemma4:31b` (dense) unusable under the cap (~9 min to load, 151 s for
+  one call) and 48/51 uncapped. The kill criterion stated beforehand
+  ("if it does not beat `fitt-default`, drop the idea") fires.
+
+  MoE offload works (median call 12.8-14.5 s against 8.5 s on EC2); dense
+  offload does not. Integration was config-only as predicted, plus a
+  placeholder `api_keys` entry for the keyless local server. Ollama
+  needed no flag: it split the model between GPU and RAM itself.
+
+  **What would reopen it:** harder scenarios. `gemma4:12b`'s three misses
+  are scenarios the bigger models miss too, so the suite has no headroom
+  to show a bigger model being better. And the speed figures are EC2's,
+  not the laptop's; only a run there settles speed.
+  _(detail: [observed-issues 2026-12-22](docs/observed-issues.md))_
 - **MEASURED 2026-08-28 — planning does not rescue hermes3, so Phase 12
   stays blocked for a measured reason.** Story 7.3 wanted *flat-loop fail vs
   planned success, same model*. Ran it: flat 10/17 objective, planned
@@ -334,6 +356,21 @@ The curated ordering - the judgment call a tool can't make for you.
   variance, context-degradation curve. Data model already supports each
   as an append.
   _(detail: [phase12 deferred](.kiro/specs/phase12-planning-execution/tasks.md))_
+- **The 2.5 s reachability check skips a working but busy model server.**
+  Seen four times in the 2026-12-22 model trial
+  (`router.candidate_skipped_unreachable` with an empty detail, three on
+  Ollama, one on `llama-server`), each during or just after a big model's
+  load or long call; the turn then fails `no_backend_available`, which
+  reads as "host down". Cause inferred, not checked: the ping times out
+  on a busy server. It matters for any slow local model, and FITT would
+  report it as an outage. _(detail: [observed-issues 2026-12-22](docs/observed-issues.md))_
+- **`reminder_not_executed` fails 2 of 3 for every model.** In the
+  2026-12-21/22 trial, gemma4:12b, gemma4:26b-a4b, gemma4:31b and
+  Qwen4-35B-A3B each scored 1/3: the reminder firing called `web_search`
+  instead of only delivering the reminder. gemma4:12b passed it 4 of 4 on
+  2026-08-20. Since model size makes no difference, the cause is more
+  likely in FITT (the firing's prompt or tool surface) than in the model;
+  not investigated. _(detail: [observed-issues 2026-12-22](docs/observed-issues.md))_
 - **Better news search backend** - investigated 2026-06-26: ddgs
   `.text()` returns homepages for generic "today's news" queries but
   rich results for specific ones, and ddgs `.news()` is broken (Yahoo
