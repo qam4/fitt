@@ -363,6 +363,19 @@ The curated ordering - the judgment call a tool can't make for you.
   variance, context-degradation curve. Data model already supports each
   as an append.
   _(detail: [phase12 deferred](.kiro/specs/phase12-planning-execution/tasks.md))_
+- **The eval commands couldn't run the 2026-12-21/22 model trial on their
+  own.** Three gaps, each worked around with a scratch script:
+  1. `fitt eval e2e` has no `--scenario` option, so rerunning one
+     scenario (`deadline_sweep` after its date fix) meant replacing
+     `seed_scenarios` before the command ran. `fitt eval rejudge` and
+     `fitt scenario run` already take `--scenario`; copy their shape.
+  2. `fitt eval matrix` shows a 3-sample result as pass or FAIL: 2/3
+     printed "pass" and 1/3 "FAIL". It should print the count.
+  3. `fitt eval alias` has no warm-up, so a big model's cold load counts
+     against it: gemma4:26b scored 3/5 with two 300 s timeouts on its
+     first calls, while the e2e run, which warms first, had none.
+  (The fourth gap, per-call timing in the e2e report, landed in
+  `e8ca790`.) _(detail: [observed-issues 2026-12-22](docs/observed-issues.md))_
 - **The 2.5 s reachability check skips a working but busy model server.**
   Seen four times in the 2026-12-22 model trial
   (`router.candidate_skipped_unreachable` with an empty detail, three on
