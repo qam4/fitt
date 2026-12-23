@@ -585,9 +585,10 @@ Then:
      ```
 
      If Windows once asked whether to let Ollama through the
-     firewall and you allowed it, it made a rule that admits
-     everyone; any matching allow rule lets a connection in, so
-     this one restricts nothing while that one exists. Find it and
+     firewall, either answer made a rule for it. **Allow** admits
+     everyone, so this rule restricts nothing while that one
+     exists; **Cancel** blocks it, and a block rule wins over this
+     allow rule, so the Hub is refused too. Find what it made and
      remove it:
 
      ```powershell
@@ -778,6 +779,9 @@ word, so it runs many times slower.
 | LM Studio | Windows, macOS, Linux | Desktop app to browse and run models; OpenAI-compatible server | Not tested |
 | vLLM | Linux (mainly NVIDIA) | Built for serving many requests at once | Not tested |
 | Strata | Windows, macOS, Linux | Adaptive cache that keeps an MoE model's busiest experts on the GPU; loads a raw GGUF and converts it once | Tested on Linux; for an MoE model on a 12 GB budget, about 5x faster than `llama-server` ([observed-issues, 2026-12-22](observed-issues.md)) |
+
+Step by step for Strata on a Windows satellite, including measuring
+it against Ollama: [strata-on-a-satellite.md](strata-on-a-satellite.md).
 
 About Strata's installer: its README's one-liner downloads a script
 from a personal GitHub account and runs it at once. Prefer a release

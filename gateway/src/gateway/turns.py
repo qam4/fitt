@@ -406,6 +406,23 @@ class TurnLog:
             out = out[-limit:]
         return out
 
+    def read_all(self, *, kind: str | None = None) -> list[TurnEvent]:
+        """Every entry of every session, oldest first.
+
+        For readers that summarise a whole run in an isolated store (the
+        e2e report's model-call timing), where the session keys aren't all
+        known up front: a cron firing's key carries its fire time. Reads
+        every day file, so it is not meant for a long-lived gateway's
+        90-day store."""
+        out: list[TurnEvent] = []
+        with self._lock:
+            for path in sorted(self._sessions_dir.glob("*/turns/*.jsonl")):
+                out.extend(self._read_one_file(path, since=None))
+        if kind is not None:
+            out = [e for e in out if e.kind == kind]
+        out.sort(key=lambda e: e.ts)
+        return out
+
     def _read_one_file(self, path: Path, *, since: float | None) -> list[TurnEvent]:
         """Parse one day file. Split out for testability; each
         file is independent so a corrupt line in one day doesn't

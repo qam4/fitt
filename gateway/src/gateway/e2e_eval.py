@@ -673,6 +673,71 @@ def aggregate(results: list[E2EResult]) -> E2EReport:
     )
 
 
+# --------------------------------------------------------------- timing
+
+
+@dataclass(frozen=True)
+class ModelCallTiming:
+    """How long the DUT took per model call over a run.
+
+    Per call rather than per scenario, because a scenario's call count
+    depends on the model (a tool loop, a retry), and per call is what two
+    engines serving the same model can be compared on. Comes from the turn
+    log's ``llm_call_completed`` records, which time the dispatch alone, so
+    tool execution isn't counted."""
+
+    calls: int
+    median_s: float | None
+    p90_s: float | None
+    total_s: float
+    in_tokens: int
+    out_tokens: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "calls": self.calls,
+            "median_s": self.median_s,
+            "p90_s": self.p90_s,
+            "total_s": self.total_s,
+            "in_tokens": self.in_tokens,
+            "out_tokens": self.out_tokens,
+        }
+
+    def render(self) -> str:
+        if not self.calls:
+            return "Timing: no model calls recorded"
+        return (
+            f"Timing: {self.calls} model calls, median {self.median_s:.1f} s, "
+            f"p90 {self.p90_s:.1f} s, total {self.total_s:.0f} s "
+            f"({self.in_tokens} tokens in, {self.out_tokens} out; warm-up excluded)"
+        )
+
+
+def summarise_model_calls(calls: list[dict[str, Any]]) -> ModelCallTiming:
+    """Fold ``llm_call_completed`` meta dicts into a :class:`ModelCallTiming`.
+
+    p90 is the nearest rank: the smallest latency with at least 90% of the
+    calls at or below it, so it is always a latency that occurred."""
+    latencies = sorted(float(c.get("latency_ms") or 0) / 1000 for c in calls)
+    n = len(latencies)
+    if n:
+        mid = n // 2
+        median: float | None = (
+            latencies[mid] if n % 2 else (latencies[mid - 1] + latencies[mid]) / 2
+        )
+        p90: float | None = latencies[max(0, -(-9 * n // 10) - 1)]
+    else:
+        median = p90 = None
+    return ModelCallTiming(
+        calls=n,
+        median_s=median,
+        p90_s=p90,
+        total_s=sum(latencies),
+        in_tokens=sum(int(c.get("in_tokens") or 0) for c in calls),
+        out_tokens=sum(int(c.get("out_tokens") or 0) for c in calls),
+    )
+
+
 # --------------------------------------------------------------- guard
 
 
@@ -812,6 +877,7 @@ def report_to_dict(
     judge_blind: bool = False,
     mode: str | None = None,
     ts: str | None = None,
+    model_calls: ModelCallTiming | None = None,
 ) -> dict[str, Any]:
     """Serialise a run for the tracked feature/model matrix.
 
@@ -834,7 +900,13 @@ def report_to_dict(
     the same rationale as ``judge_model``: a result is uninterpretable
     without knowing what produced it, and this one was invisible for the
     whole life of the harness — the loop was chosen by whatever
-    ``orchestration:`` the operator's config happened to hold."""
+    ``orchestration:`` the operator's config happened to hold.
+
+    ``model_calls`` is the run's per-call timing (:class:`ModelCallTiming`),
+    or ``None`` when it wasn't measured: a sidecar from before the field
+    existed, or a run with no turn log. ``None`` rather than zeros, so an
+    unmeasured run can't read as an instant one. Added, not changed, so no
+    :data:`SIDECAR_SCHEMA` bump."""
     return {
         "schema": SIDECAR_SCHEMA,
         "dut": dut,
@@ -849,6 +921,7 @@ def report_to_dict(
         "total": report.total,
         "judged": report.judged,
         "judge_passed": report.judge_passed,
+        "model_calls": model_calls.to_dict() if model_calls is not None else None,
         "scenarios": [
             {
                 "scenario": r.scenario,

@@ -231,6 +231,29 @@ _TIMELINE_KINDS = (
 )
 
 
+WARM_SESSION = "e2e-warm"
+"""The session ``fitt eval e2e`` sends its warm-up turn in. Its model call
+can include loading the model, so it is left out of the run's timing."""
+
+
+def model_calls_in_run(
+    turns_log: Any, *, exclude_sessions: tuple[str, ...] = (WARM_SESSION,)
+) -> list[dict[str, Any]]:
+    """Every ``llm_call_completed`` record of a run, as its meta dict.
+
+    Reads the whole (isolated) turn log rather than the graded sessions,
+    because a run's model calls also happen in a scenario's earlier turns
+    and in a cron firing's own session: 21 of 133 calls in one measured run
+    (2026-12-22). Returns [] when no turn log is wired."""
+    if turns_log is None:
+        return []
+    return [
+        dict(e.meta)
+        for e in turns_log.read_all(kind="llm_call_completed")
+        if e.session_key not in exclude_sessions
+    ]
+
+
 def _timeline_from_turns(app: Any, session_id: str) -> tuple[dict[str, Any], ...]:
     """Recover the per-iteration turn timeline (Tier 2).
 

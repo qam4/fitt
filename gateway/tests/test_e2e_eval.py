@@ -1018,3 +1018,67 @@ def test_an_absent_judge_blind_defaults_to_anchored() -> None:
     anchored, so False is the historical fact, not a guess. That's why
     this field needs no SIDECAR_SCHEMA bump."""
     assert _sidecar()["judge_blind"] is False
+
+
+# --------------------------------------------------------------- model-call timing
+#
+# Until 2026-12-22 an e2e run recorded pass/fail and nothing about speed,
+# though every model call's latency was already in the turn log. Comparing
+# two engines on the same model (llama-server against Strata) took a
+# scratch script reading the run's temp folder, which a run on the hub
+# would not have.
+
+
+def _calls(*latencies_ms: int) -> list[dict[str, Any]]:
+    return [{"latency_ms": ms, "in_tokens": 1000, "out_tokens": 50} for ms in latencies_ms]
+
+
+def test_model_call_timing_reports_median_and_p90() -> None:
+    from gateway.e2e_eval import summarise_model_calls
+
+    t = summarise_model_calls(_calls(4000, 1000, 10000, 2000, 3000))
+
+    assert t.calls == 5
+    assert t.median_s == pytest.approx(3.0)
+    # Nearest rank: the smallest value with at least 90% of calls at or
+    # below it. With 5 calls that is the 5th, the slowest one.
+    assert t.p90_s == pytest.approx(10.0)
+    assert t.total_s == pytest.approx(20.0)
+    assert t.in_tokens == 5000 and t.out_tokens == 250
+
+
+def test_model_call_timing_of_a_run_with_no_calls_says_so() -> None:
+    """A run where every turn failed before reaching the model must not
+    read as an infinitely fast one."""
+    from gateway.e2e_eval import summarise_model_calls
+
+    t = summarise_model_calls([])
+
+    assert t.calls == 0
+    assert t.median_s is None and t.p90_s is None
+    assert "no model calls" in t.render()
+
+
+def test_sidecar_records_model_call_timing() -> None:
+    from gateway.e2e_eval import summarise_model_calls
+
+    d = _sidecar(model_calls=summarise_model_calls(_calls(2000, 4000)))
+
+    assert d["model_calls"]["calls"] == 2
+    assert d["model_calls"]["median_s"] == pytest.approx(3.0)
+    assert d["model_calls"]["p90_s"] == pytest.approx(4.0)
+
+
+def test_a_sidecar_without_timing_says_unmeasured_not_zero() -> None:
+    """An older run, or one whose turn log wasn't wired, has no timing.
+    Recording 0 s would read as instant."""
+    assert _sidecar()["model_calls"] is None
+
+
+def test_timing_summary_line_names_the_numbers() -> None:
+    from gateway.e2e_eval import summarise_model_calls
+
+    line = summarise_model_calls(_calls(2000, 4000)).render()
+
+    assert "2 model calls" in line
+    assert "median 3.0 s" in line and "p90 4.0 s" in line

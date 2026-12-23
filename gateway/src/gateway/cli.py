@@ -1951,9 +1951,11 @@ def eval_e2e_cmd(
 
     from .config import fitt_home
     from .e2e_driver import (
+        WARM_SESSION,
         auto_approve_for_eval,
         build_http_dispatch,
         isolate_run_paths,
+        model_calls_in_run,
         snapshot_app,
     )
     from .e2e_eval import (
@@ -1964,6 +1966,7 @@ def eval_e2e_cmd(
         objective_label,
         report_to_dict,
         run_scenario,
+        summarise_model_calls,
     )
     from .e2e_judge import CliJudge
     from .e2e_scenarios import seed_scenarios
@@ -2014,6 +2017,11 @@ def eval_e2e_cmd(
     import os
     import tempfile
 
+    # The report belongs to the operator, not to the scratch home: resolve
+    # its default location before FITT_HOME is pointed away. Computed after
+    # the switch, a run without --out wrote its report into the temp
+    # folder (inside the hub's container, one that vanishes with it).
+    report_home = fitt_home()
     iso_home = Path(tempfile.mkdtemp(prefix="fitt-e2e-"))
     os.environ["FITT_HOME"] = str(iso_home)
     if judge_detail == "max":
@@ -2117,7 +2125,9 @@ def eval_e2e_cmd(
             # Warm the DUT via one real turn so it loads at the
             # configured num_ctx (build_http_dispatch registers the
             # throwaway session for us).
-            warm_dispatch = build_http_dispatch(app, alias=dut, token=token, session_id="e2e-warm")
+            warm_dispatch = build_http_dispatch(
+                app, alias=dut, token=token, session_id=WARM_SESSION
+            )
             await warm_dispatch([{"role": "user", "content": "hi"}])
             return evicted, await list_loaded(endpoint)
 
@@ -2217,11 +2227,16 @@ def eval_e2e_cmd(
         return aggregate(results)
 
     report = asyncio.run(_run())
-    rendered = report.render()
+    # Speed next to quality: every model call of the run, from the turn
+    # log, so two engines serving one model can be compared on the same
+    # report (the 2026-12-22 llama-server vs Strata comparison needed a
+    # scratch script for this).
+    timing = summarise_model_calls(model_calls_in_run(getattr(app.state, "turns", None)))
+    rendered = report.render() + "\n" + timing.render()
     _console.print(rendered)
 
     ts = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
-    out_path = out or (fitt_home() / "eval" / f"e2e-{ts}.md")
+    out_path = out or (report_home / "eval" / f"e2e-{ts}.md")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     lines = [
         f"# Judged e2e report — dut=`{dut}` mode=`{mode}` samples={samples} judge={use_judge}",
@@ -2295,6 +2310,7 @@ def eval_e2e_cmd(
                 judge_command=judge_command if use_judge else None,
                 judge_blind=judge_blind if use_judge else False,
                 mode=mode,
+                model_calls=timing,
             ),
             indent=2,
         ),
