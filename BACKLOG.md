@@ -500,3 +500,40 @@ The curated ordering - the judgment call a tool can't make for you.
   *for* the agent (numbered steps, exact commands, fallbacks). ~half a
   day per recipe.
   _(source: project-overview steering)_
+- **Keep some data on local models only (later; not a concern while the
+  operator runs local models).** Nothing in FITT can mark a tool's or
+  skill's output as "local models only", so a mail skill (OpenClaw's
+  `gog`) would show mail to whatever model the turn runs on. Three
+  routes to a cloud model: the user picks a cloud alias, the alias
+  falls back to a cloud model when the satellite sleeps, or a later
+  cloud turn recalls the content from history through `memory_search`.
+  The shape that would hold is a per-tool or per-skill flag the router
+  enforces (refuse to dispatch to a cloud backend once such output is in
+  the conversation), not a rule the operator remembers.
+  _(source: 2026-12-23 discussion of Google mail and calendar skills)_
+- **A `gog` mail skill must ask for compact output.** The binding limit
+  is where the local model's quality drops, not its window: see
+  observed-issues "Prompt-size budget" (8B models wobble at 4-6K tokens
+  of prompt, 12-14B hold to about 8-10K) and "Monitor prompt size
+  against the model's input budget" above. In the 2026-12-21/22 runs a
+  model call averaged about 7,800 prompt tokens (Qwen4: 1,016,278 over
+  131 calls). Tool results add to that within a turn and the history cap
+  doesn't bound them: one call in the news-search scenario reached
+  17,013 tokens, and
+  `project_shell` returns up to 64 KB, roughly 16K tokens. So the recipe
+  should list subjects, senders and snippets a few messages at a time
+  and fetch a body only when asked. A longer context window alone
+  doesn't relax this.
+  _(source: 2026-12-23 discussion of Google mail and calendar skills)_
+- **Home Assistant's MCP server is remote; FITT's MCP client only spawns
+  local processes (needed before Phase 11).** Home Assistant (2025.2+)
+  serves MCP at `/api/mcp` over HTTP with OAuth 2.0 + PKCE
+  ([its docs](https://www.home-assistant.io/integrations/mcp_server/),
+  read 2026-12-23); `gateway/src/gateway/mcp.py` speaks JSON-RPC over
+  stdio to child processes only. So it needs an HTTP transport in the
+  client, or a stdio-to-HTTP bridge as the child process; whether HA's
+  OAuth login works from a headless container is unchecked. HA's
+  "Home Assistant" tool set (logs, automations, integrations, repairs;
+  admin only) is the configuration-help part; start it read-only (HA's
+  own option).
+  _(source: 2026-12-23 discussion of FITT helping configure Home Assistant)_
