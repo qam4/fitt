@@ -500,6 +500,66 @@ The curated ordering - the judgment call a tool can't make for you.
   *for* the agent (numbered steps, exact commands, fallbacks). ~half a
   day per recipe.
   _(source: project-overview steering)_
+- **Shrink a single turn's prompt for small local models (decided
+  2026-12-23).** Small local models lose tool-call discipline as the
+  prompt grows (observed-issues "Prompt-size budget"), and a FITT turn
+  starts at 7,874 tokens before any history: 6,157 of them the 35 tool
+  descriptions, 959 the capability block, 379 identity (measured
+  2026-12-23 with cl100k on this config; the trial's models reported
+  7,162 and 7,891 for "Hi, how are you?"). Every model call in a turn
+  sends all of it again. Three parts:
+  1. **Less-is-More tool selection**
+     ([arXiv 2411.15399](https://arxiv.org/abs/2411.15399), DATE 2025):
+     first ask the model, with no tools, to describe the tools it
+     needs; match those descriptions to the real tools (or to a cluster
+     of tools used together) with a small embedding model; send only
+     those; fall back to all tools when the match is weak or the call
+     fails. Tested on Ollama with quantized 8B-class models and 46-51
+     tools, no fine-tuning; not tested on multi-turn chat. FITT already
+     has an embedding model (`fitt-embed`). On the trial's turns the
+     largest prompt would drop from 7,702 to about 2,400 tokens
+     (reminder) and from 11,874 to about 6,000 (news), estimated from
+     the measured parts.
+  2. **Drop the tool list from the capability block.** The block prints
+     every tool's `description` again (`capabilities.py`), the same
+     field the tool list already carries, so each description goes out
+     twice. Nothing in the record shows the second copy helping: the
+     2026-05-10 "I can't provide weather forecasts" refusal happened
+     with `http_get` in it, and in August the two copies of
+     `cron_add`'s `text` guidance disagreed and the model followed the
+     block's. Keep the rest of the block (current time, approvals,
+     honest reporting, current facts, the missing-tool format). If a
+     small model then misses tools, check whether it reads the tool
+     list as well as the system prose.
+  3. **Stable parts first, changing parts last.** Local engines
+     (Ollama, llama.cpp, Strata) reuse the previous request's KV cache
+     up to the first token that differs. FITT's system prompt opens
+     with the capability block, whose first line is `[Current time]`
+     (`chat.py`, `capabilities.py`), and recalled memory changes per
+     turn too; moving those after identity and the tool descriptions
+     lets the stable part come from cache. Speed only: cached tokens
+     still cost the model attention. In the 2026-12-21 trial
+     llama-server read 514,873 of the 1,016,278 prompt tokens itself,
+     so about half already came from cache. Less-is-More changes the
+     tool list per request, so within a request keep it fixed across
+     its calls.
+
+  Considered and not pursued: hiding old tool results *within* a turn.
+  Between turns FITT already keeps only a short summary per result
+  (`memory.py`, `result_summary`); within the trial's turns results
+  added 0.6-4K tokens and the last call needed them; the one overflow
+  (17,013 tokens) would fit after part 1's saving; and big one-time
+  results (a mail list) are kept small by the skill instead.
+  Left as is (decided 2026-12-23): a thinking model's reasoning from
+  earlier calls is sent back on later calls in the same turn
+  (`agent_loop.py`, `assistant_message_from_response`). In a normal
+  turn it adds a few hundred tokens (gemma4:12b's reminder turn: call 2
+  was 558 tokens bigger than call 1); the extreme case, qwen3:14b
+  growing from about 4K to 41K (observed-issues 2026-08-10), came with
+  a tool loop the loop brake now stops. Revisit if a thinking model's
+  turns still grow after part 1.
+  _(source: 2026-12-23 discussion of prompt size; research survey in
+  the chat: Less-is-More, RAG-MCP, TinyAgent, MCP-Zero, tool search)_
 - **Keep some data on local models only (later; not a concern while the
   operator runs local models).** Nothing in FITT can mark a tool's or
   skill's output as "local models only", so a mail skill (OpenClaw's
